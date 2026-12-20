@@ -1,0 +1,773 @@
+"""Thread-safe monitoring engine, background frame grabber, and clean post-lock resume."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from face_lock.config import AppConfig
+from face_lock.lockers import LockResult, ScreenLocker, get_screen_locker
+from face_lock.notifier import TelegramNotifier
+from face_lock.recognizer import AnalysisResult, FaceRecognizer
+from face_lock.snapshots import SnapshotStore
+from face_lock.state_machine import (
+    EngineState,
+    FrameObservation,
+    GuardMode,
+    GuardStateMachine,
+    LockAction,
+    StateTransition,
+)
+from face_lock.storage import validate_encodings_array
+
+logger = logging.getLogger(__name__)
+
+PREVIEW_WIDTH: int = 320
+
+# Probe script run in a subprocess on macOS — keeps OpenCV camera access off the
+# main/monitor thread during lock wait to avoid AVFoundation cross-thread issues.
+_MACOS_CAMERA_PROBE = (
+    "import cv2, sys; "
+    "c = cv2.VideoCapture(int(sys.argv[1])); "
+    "ret, _ = c.read(); "
+    "c.release(); "
+    "sys.exit(0 if ret else 1)"
+)
+
+
+class _FrameGrabber:
+    """Drains the camera buffer on a background thread so ``cap.read()`` lag never
+    delays recognition — the monitor loop always processes the freshest frame.
+
+    The grabber thread owns ``cap`` and releases it in its ``finally`` block.
+    Consecutive failed reads clear the cached frame so an unplugged or stalled
+    camera fails safe into ``CAMERA_ERROR`` instead of replaying a stale frame.
+    """
+
+    def __init__(self, cap: Any, *, stale_failure_threshold: int = 5) -> None:
+        self._cap = cap
+        self._frame: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._running = True
+        self._stale_failure_threshold = max(1, stale_failure_threshold)
+        self._consecutive_failures = 0
+        self._ready_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="face-lock-frame-grabber",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while self._running:
+                try:
+                    ret, frame = self._cap.read()
+                except Exception:
+                    ret, frame = False, None
+
+                if ret and frame is not None:
+                    with self._lock:
+                        self._consecutive_failures = 0
+                        self._frame = frame
+                    self._ready_event.set()
+                else:
+                    with self._lock:
+                        self._consecutive_failures += 1
+                        if self._consecutive_failures >= self._stale_failure_threshold:
+                            self._frame = None
+                    self._ready_event.set()
+                    time.sleep(0.01)
+        finally:
+            self._ready_event.set()
+            with contextlib.suppress(Exception):
+                self._cap.release()
+
+    def wait_ready(self, timeout: float = 1.0) -> bool:
+        """Wait until at least one ``cap.read()`` attempt has completed."""
+        return self._ready_event.wait(timeout=timeout)
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        with self._lock:
+            if self._frame is None:
+                return False, None
+            return True, self._frame.copy()
+
+    def stop(self) -> None:
+        self._running = False
+        self._thread.join(timeout=3.0)
+
+
+@dataclass(frozen=True)
+class MonitorEvent:
+    """Structured event emitted by ``MonitorEngine`` for CLI logging or Milestone 3 UI."""
+
+    kind: str
+    message: str
+    timestamp: float
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MonitorStatus:
+    """Thread-safe point-in-time snapshot of ``MonitorEngine`` state."""
+
+    running: bool
+    state: EngineState
+    mode: GuardMode
+    paused_for_lock: bool
+    unknown_streak: int
+    streak_limit: int
+    camera_error_count: int
+    last_lock_reason: str | None
+    last_lock_time: float | None
+    last_snapshot_path: Path | None
+    encodings_count: int
+    tolerance: float
+    owner_grace: float
+    walk_away_seconds: float
+    last_error: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "state": self.state.value,
+            "mode": self.mode.value,
+            "paused_for_lock": self.paused_for_lock,
+            "unknown_streak": self.unknown_streak,
+            "streak_limit": self.streak_limit,
+            "camera_error_count": self.camera_error_count,
+            "last_lock_reason": self.last_lock_reason,
+            "last_lock_time": self.last_lock_time,
+            "last_snapshot_path": str(self.last_snapshot_path) if self.last_snapshot_path else None,
+            "encodings_count": self.encodings_count,
+            "tolerance": self.tolerance,
+            "owner_grace": self.owner_grace,
+            "walk_away_seconds": self.walk_away_seconds,
+            "last_error": self.last_error,
+        }
+
+
+EventCallback = Callable[[MonitorEvent], None]
+UnlockWaiter = Callable[[threading.Event], bool]
+
+
+def _default_camera_factory(camera_index: int) -> Any:
+    import cv2
+
+    return cv2.VideoCapture(camera_index)
+
+
+def _draw_preview_overlay(
+    frame: np.ndarray,
+    analysis: AnalysisResult | None,
+    transition: StateTransition,
+    mode: GuardMode,
+    streak_limit: int,
+) -> np.ndarray:
+    """Annotate a copy of ``frame`` with detection boxes and bottom status bar."""
+    try:
+        import cv2
+    except Exception:
+        return frame
+
+    annotated = frame.copy()
+    if analysis is not None:
+        for det in analysis.detections:
+            top, right, bottom, left = det.location
+            color = (0, 220, 90) if det.is_known else (0, 60, 255)
+            label = "You" if det.is_known else f"UNKNOWN ({det.min_distance:.2f})"
+            cv2.rectangle(annotated, (left, top), (right, bottom), color, 2)
+            cv2.putText(
+                annotated,
+                label,
+                (left, max(18, top - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+            )
+
+    if transition.state == EngineState.DISARMED:
+        status_text = f"[{mode.value}] DISARMED"
+        status_color = (180, 180, 180)
+        bar_streak = 0
+        bar_limit = 1
+    elif transition.state == EngineState.CAMERA_ERROR:
+        status_text = "CAMERA ERROR"
+        status_color = (0, 60, 255)
+        bar_streak = 1
+        bar_limit = 1
+    elif analysis is None or analysis.face_count == 0:
+        if mode == GuardMode.WALK_AWAY:
+            status_text = f"[{mode.value}] Absent {transition.absence_seconds:.0f}s"
+        else:
+            status_text = f"[{mode.value}] No face"
+        status_color = (180, 180, 180)
+        bar_streak = 0
+        bar_limit = 1
+    else:
+        status_text = f"[{mode.value}] Streak: {transition.unknown_streak}/{streak_limit}"
+        status_color = (0, 60, 255) if transition.unknown_streak > 0 else (0, 220, 90)
+        bar_streak = transition.unknown_streak
+        bar_limit = max(1, streak_limit)
+
+    h, w = annotated.shape[:2]
+    bar_h = 36
+    cv2.rectangle(annotated, (0, max(0, h - bar_h)), (w, h), (30, 30, 30), -1)
+    cv2.putText(
+        annotated,
+        status_text,
+        (10, max(16, h - 10)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        status_color,
+        2,
+    )
+    cv2.putText(
+        annotated,
+        "Q = quit",
+        (max(10, w - 100), max(16, h - 10)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (160, 160, 160),
+        1,
+    )
+    if bar_limit > 0 and bar_streak > 0:
+        bar_w = int(max(0, w - 20) * min(bar_streak / bar_limit, 1.0))
+        cv2.rectangle(
+            annotated,
+            (10, max(0, h - bar_h - 6)),
+            (10 + bar_w, max(0, h - bar_h - 2)),
+            status_color,
+            -1,
+        )
+    return annotated
+
+
+class MonitorEngine:
+    """Thread-safe controller for continuous webcam monitoring without ``os.execv``.
+
+    Designed so both the CLI (``face-lock`` / ``faceguard.py``) and Milestone 3's
+    local web UI + system tray control the exact same engine instance across lock
+    and unlock cycles.
+    """
+
+    def __init__(
+        self,
+        known_encodings: np.ndarray,
+        config: AppConfig | None = None,
+        *,
+        recognizer: FaceRecognizer | None = None,
+        locker: ScreenLocker | None = None,
+        snapshot_store: SnapshotStore | None = None,
+        notifier: TelegramNotifier | None = None,
+        on_event: EventCallback | None = None,
+        clock: Callable[[], float] | None = None,
+        camera_factory: Callable[[int], Any] | None = None,
+        unlock_waiter: UnlockWaiter | None = None,
+        annotate_preview: bool = True,
+        unlock_initial_delay: float = 3.0,
+        unlock_poll_interval: float = 2.0,
+    ) -> None:
+        self._known_encodings = validate_encodings_array(known_encodings)
+        self._config = config if config is not None else AppConfig()
+        self._config.validate()
+
+        self._recognizer = recognizer if recognizer is not None else FaceRecognizer()
+        self._locker = locker if locker is not None else get_screen_locker()
+        self._snapshot_store = (
+            snapshot_store
+            if snapshot_store is not None
+            else SnapshotStore(max_snapshots=self._config.max_snapshots)
+        )
+        self._notifier = (
+            notifier
+            if notifier is not None
+            else TelegramNotifier(
+                token=self._config.telegram_token,
+                chat_id=self._config.telegram_chat_id,
+            )
+        )
+        self._on_event = on_event
+        self._clock = time.monotonic if clock is None else clock
+        self._camera_factory = (
+            _default_camera_factory if camera_factory is None else camera_factory
+        )
+        self._custom_camera_factory = camera_factory is not None
+        self._unlock_waiter = unlock_waiter
+        self._annotate_preview = annotate_preview
+        self._unlock_initial_delay = unlock_initial_delay
+        self._unlock_poll_interval = unlock_poll_interval
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._paused_for_lock = False
+        self._latest_frame: np.ndarray | None = None
+        self._last_lock_reason: str | None = None
+        self._last_snapshot_path: Path | None = None
+        self._last_error: str = ""
+        self._last_grace_log: float = -1.0
+
+        self._sm = GuardStateMachine(
+            self._config.to_state_machine_config(),
+            on_state_change=self._handle_state_change,
+            on_camera_error=self._handle_camera_error_callback,
+        )
+
+    def _emit(self, kind: str, message: str, **details: Any) -> None:
+        cb = self._on_event
+        if cb is None:
+            return
+        event = MonitorEvent(
+            kind=kind,
+            message=message,
+            timestamp=self._clock(),
+            details=details,
+        )
+        try:
+            cb(event)
+        except Exception:
+            logger.exception("Monitor event callback failed for event %s", kind)
+
+    def _handle_state_change(
+        self, old_state: EngineState, new_state: EngineState, reason: str
+    ) -> None:
+        self._emit(
+            "state_changed",
+            f"State changed: {old_state.value} -> {new_state.value} ({reason})",
+            old_state=old_state.value,
+            new_state=new_state.value,
+            reason=reason,
+        )
+
+    def _handle_camera_error_callback(self, error_count: int, error: str) -> None:
+        self._last_error = error
+        self._emit(
+            "camera_error",
+            f"Camera failure threshold reached ({error_count}): {error}",
+            error_count=error_count,
+            error=error,
+        )
+
+    def start(self, *, armed: bool = True) -> None:
+        """Start the monitoring background thread."""
+        with self._lock:
+            if self._running:
+                raise RuntimeError("MonitorEngine is already running.")
+            self._stop_event.clear()
+            self._paused_for_lock = False
+            self._last_error = ""
+            if armed:
+                self._sm.arm(self._clock())
+            else:
+                self._sm.disarm(self._clock())
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="face-lock-monitor",
+                daemon=True,
+            )
+            self._thread.start()
+        self._emit("started", "MonitorEngine started.", armed=armed)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Signal the monitoring loop to stop and wait cleanly for camera release."""
+        with self._lock:
+            thread = self._thread
+            self._stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lock:
+            self._running = False
+            self._paused_for_lock = False
+            self._thread = None
+            self._latest_frame = None
+        self._emit("stopped", "MonitorEngine stopped.")
+
+    def arm(self) -> None:
+        """Arm the guard state machine."""
+        with self._lock:
+            self._sm.arm(self._clock())
+        self._emit("armed", "Guard armed.")
+
+    def disarm(self) -> None:
+        """Disarm the guard state machine (pauses locking while keeping engine alive)."""
+        with self._lock:
+            self._sm.disarm(self._clock())
+        self._emit("disarmed", "Guard disarmed.")
+
+    def set_mode(self, mode: GuardMode) -> None:
+        """Change operating guard mode dynamically (thread-safe)."""
+        with self._lock:
+            self._config.mode = mode
+            self._sm.set_mode(mode, self._clock())
+        self._emit("mode_changed", f"Guard mode changed to {mode.value}.", mode=mode.value)
+
+    def update_settings(
+        self,
+        *,
+        tolerance: float | None = None,
+        owner_grace: float | None = None,
+        walk_away_seconds: float | None = None,
+        streak_limit: int | None = None,
+        shoulder_surf_streak: int | None = None,
+        mode: GuardMode | None = None,
+    ) -> None:
+        """Update runtime sensitivity/mode parameters dynamically (ready for Milestone 3 UI)."""
+        with self._lock:
+            if tolerance is not None:
+                self._config.tolerance = tolerance
+            if owner_grace is not None:
+                self._config.owner_grace = owner_grace
+            if walk_away_seconds is not None:
+                self._config.walk_away_seconds = walk_away_seconds
+            if streak_limit is not None:
+                self._config.streak_limit = streak_limit
+            if shoulder_surf_streak is not None:
+                self._config.shoulder_surf_streak = shoulder_surf_streak
+            if mode is not None:
+                self._config.mode = mode
+            self._config.validate()
+            self._sm.update_config(self._config.to_state_machine_config(), self._clock())
+
+    def get_status(self) -> MonitorStatus:
+        """Return an immutable snapshot of current engine status."""
+        with self._lock:
+            active_streak_limit = (
+                self._config.shoulder_surf_streak
+                if self._sm.mode == GuardMode.SHOULDER_SURF
+                else self._config.streak_limit
+            )
+            return MonitorStatus(
+                running=self._running,
+                state=self._sm.state,
+                mode=self._sm.mode,
+                paused_for_lock=self._paused_for_lock,
+                unknown_streak=self._sm.unknown_streak,
+                streak_limit=active_streak_limit,
+                camera_error_count=self._sm.camera_error_count,
+                last_lock_reason=self._last_lock_reason,
+                last_lock_time=self._sm.last_lock_time,
+                last_snapshot_path=self._last_snapshot_path,
+                encodings_count=int(self._known_encodings.shape[0]),
+                tolerance=self._config.tolerance,
+                owner_grace=self._config.owner_grace,
+                walk_away_seconds=self._config.walk_away_seconds,
+                last_error=self._last_error,
+            )
+
+    def get_latest_frame(self) -> np.ndarray | None:
+        """Return a copy of the latest preview BGR frame (or None if unavailable)."""
+        with self._lock:
+            if self._latest_frame is None:
+                return None
+            return self._latest_frame.copy()
+
+    def get_latest_jpeg(self, *, quality: int = 80) -> bytes | None:
+        """Encode the latest preview frame as JPEG bytes (for Milestone 3 web UI streaming)."""
+        frame = self.get_latest_frame()
+        if frame is None:
+            return None
+        import cv2
+
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            return None
+        return encoded.tobytes()
+
+    def _open_grabber(self) -> _FrameGrabber | None:
+        try:
+            cap = self._camera_factory(self._config.camera_index)
+        except Exception as exc:
+            err = f"Camera open raised {type(exc).__name__}: {exc}"
+            with self._lock:
+                self._last_error = err
+                self._sm.record_camera_error(self._clock(), err)
+            return None
+
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+            err = f"Cannot open camera index {self._config.camera_index}."
+            with self._lock:
+                self._last_error = err
+                self._sm.record_camera_error(self._clock(), err)
+            return None
+
+        return _FrameGrabber(cap)
+
+    def _default_wait_for_unlock(self, stop_event: threading.Event) -> bool:
+        """Wait until the camera becomes readable again after locking (interruptible)."""
+        if self._unlock_initial_delay > 0 and stop_event.wait(self._unlock_initial_delay):
+            return False
+
+        while not stop_event.is_set():
+            readable = False
+            if sys.platform == "darwin" and not self._custom_camera_factory:
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-c", _MACOS_CAMERA_PROBE, str(self._config.camera_index)],
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                        shell=False,
+                    )
+                    readable = proc.returncode == 0
+                except Exception:
+                    readable = False
+            else:
+                cap = None
+                try:
+                    cap = self._camera_factory(self._config.camera_index)
+                    if cap is not None and cap.isOpened():
+                        ret, _ = cap.read()
+                        readable = bool(ret)
+                except Exception:
+                    readable = False
+                finally:
+                    if cap is not None:
+                        with contextlib.suppress(Exception):
+                            cap.release()
+
+            if readable:
+                return True
+            if stop_event.wait(max(0.05, self._unlock_poll_interval)):
+                return False
+        return False
+
+    def _handle_lock_action(self, action: LockAction, clean_frame: np.ndarray) -> bool:
+        """Confirm full-res (when needed), save snapshot, lock FIRST, then alert Telegram."""
+        with self._lock:
+            tolerance = self._config.tolerance
+            known_encodings = self._known_encodings
+
+        if action.requires_full_res_check:
+            require_no_owner = action.reason != "shoulder_surf"
+            if hasattr(self._recognizer, "confirm_full_res"):
+                still_unknown, owner_recognized = self._recognizer.confirm_full_res(
+                    clean_frame,
+                    known_encodings,
+                    tolerance,
+                    require_no_owner=require_no_owner,
+                )
+            else:
+                still_unknown = self._recognizer.still_unknown_at_full_res(
+                    clean_frame,
+                    known_encodings,
+                    tolerance,
+                    require_no_owner=require_no_owner,
+                )
+                owner_recognized = (not still_unknown) and require_no_owner
+            if not still_unknown:
+                with self._lock:
+                    self._sm.cancel_pending_lock(
+                        self._clock(),
+                        owner_recognized=owner_recognized,
+                    )
+                self._emit(
+                    "lock_cancelled",
+                    f"Lock cancelled ({action.reason}) — full-res re-check did not confirm threat.",
+                    reason=action.reason,
+                    owner_recognized=owner_recognized,
+                )
+                return False
+
+        snap_path: Path | None = None
+        if action.capture_snapshot:
+            try:
+                snap_path = self._snapshot_store.save_frame(clean_frame)
+                with self._lock:
+                    self._last_snapshot_path = snap_path
+                self._emit(
+                    "snapshot_saved",
+                    f"Snapshot saved → {snap_path}",
+                    path=str(snap_path),
+                    reason=action.reason,
+                )
+            except Exception as exc:
+                self._emit(
+                    "snapshot_failed",
+                    f"Failed to save snapshot: {exc}",
+                    error=str(exc),
+                )
+
+        # Lock FIRST, alert AFTER: network I/O must never delay screen locking.
+        self._emit("lock_triggered", f"Locking screen ({action.reason}).", reason=action.reason)
+        lock_result: LockResult = self._locker.lock()
+        with self._lock:
+            self._last_lock_reason = action.reason
+            if not lock_result.success:
+                self._last_error = lock_result.error
+
+        if lock_result.success:
+            self._emit(
+                "lock_succeeded",
+                f"Screen locked via {lock_result.locker}:{lock_result.method}.",
+                reason=action.reason,
+                locker=lock_result.locker,
+                method=lock_result.method,
+            )
+        else:
+            self._emit(
+                "lock_failed",
+                f"Screen lock failed ({lock_result.locker}): {lock_result.error}",
+                reason=action.reason,
+                locker=lock_result.locker,
+                error=lock_result.error,
+            )
+
+        if action.send_alert and snap_path is not None and self._notifier.is_configured:
+            notif = self._notifier.send_intruder_alert(snap_path, reason=action.reason)
+            if notif.sent:
+                self._emit("alert_sent", "Telegram alert sent.", reason=action.reason)
+            else:
+                self._emit(
+                    "alert_failed",
+                    f"Telegram alert failed: {notif.error}",
+                    reason=action.reason,
+                    error=notif.error,
+                )
+
+        return lock_result.success
+
+    def _run_loop(self) -> None:
+        grabber: _FrameGrabber | None = None
+        try:
+            while not self._stop_event.is_set():
+                if grabber is None:
+                    grabber = self._open_grabber()
+                    if grabber is None:
+                        self._stop_event.wait(0.2)
+                        continue
+                    grabber.wait_ready(timeout=1.0)
+
+                ret, frame = grabber.read()
+                if not ret or frame is None:
+                    with self._lock:
+                        self._sm.record_camera_error(self._clock(), "Camera frame read failed")
+                    self._stop_event.wait(0.05)
+                    continue
+
+                with self._lock:
+                    state_now = self._sm.state
+                    tolerance = self._config.tolerance
+                    interval = self._config.interval
+                    mode = self._sm.mode
+                    known_encodings = self._known_encodings
+
+                # Keep preview alive while disarmed without running recognition.
+                if state_now == EngineState.DISARMED:
+                    disarmed_transition = StateTransition(state=EngineState.DISARMED)
+                    preview = (
+                        _draw_preview_overlay(frame, None, disarmed_transition, mode, 1)
+                        if self._annotate_preview
+                        else frame
+                    )
+                    with self._lock:
+                        self._latest_frame = preview
+                    self._stop_event.wait(max(0.05, interval))
+                    continue
+
+                clean_frame = frame
+                try:
+                    analysis = self._recognizer.analyze_frame(
+                        clean_frame, known_encodings, tolerance
+                    )
+                except Exception as exc:
+                    err = f"Frame recognition error: {type(exc).__name__}: {exc}"
+                    with self._lock:
+                        self._last_error = err
+                        self._sm.record_camera_error(self._clock(), err)
+                    self._stop_event.wait(0.1)
+                    continue
+
+                obs = FrameObservation(
+                    owner_present=analysis.owner_present,
+                    unknown_present=analysis.unknown_present,
+                    face_count=analysis.face_count,
+                )
+
+                now = self._clock()
+                with self._lock:
+                    transition = self._sm.evaluate(obs, now)
+                    active_streak_limit = (
+                        self._config.shoulder_surf_streak
+                        if self._sm.mode == GuardMode.SHOULDER_SURF
+                        else self._config.streak_limit
+                    )
+                    current_mode = self._sm.mode
+
+                if transition.grace_suppressed and (now - self._last_grace_log) >= 1.0:
+                    self._last_grace_log = now
+                    self._emit("grace_suppressed", transition.message)
+
+                if self._annotate_preview:
+                    preview = _draw_preview_overlay(
+                        clean_frame,
+                        analysis,
+                        transition,
+                        current_mode,
+                        active_streak_limit,
+                    )
+                else:
+                    preview = clean_frame
+
+                with self._lock:
+                    self._latest_frame = preview
+
+                if transition.action is not None:
+                    locked = self._handle_lock_action(transition.action, clean_frame)
+                    if locked and not self._stop_event.is_set():
+                        # Pause camera cleanly during lock and reopen capture on unlock
+                        # (NO os.execv, so Milestone 3's web UI + tray stay alive).
+                        with self._lock:
+                            self._paused_for_lock = True
+                            self._latest_frame = None
+                        grabber.stop()
+                        grabber = None
+                        self._emit(
+                            "paused_for_unlock",
+                            "Monitoring paused — waiting for screen unlock.",
+                        )
+
+                        waiter = (
+                            self._unlock_waiter
+                            if self._unlock_waiter is not None
+                            else self._default_wait_for_unlock
+                        )
+                        unlocked = waiter(self._stop_event)
+                        with self._lock:
+                            self._paused_for_lock = False
+                            if unlocked and not self._stop_event.is_set():
+                                self._sm.reset_timers_after_unlock(self._clock())
+                        if unlocked and not self._stop_event.is_set():
+                            self._emit(
+                                "resumed",
+                                "Screen unlocked — reopening camera and resuming.",
+                            )
+                        continue
+
+                # Skip idle interval while building an unknown-face streak for fast reaction.
+                if transition.unknown_streak == 0 and interval > 0:
+                    self._stop_event.wait(interval)
+        finally:
+            if grabber is not None:
+                grabber.stop()
+            with self._lock:
+                self._running = False
+                self._paused_for_lock = False

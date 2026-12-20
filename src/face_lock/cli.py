@@ -1,0 +1,316 @@
+"""Command-line interface for ``face-lock`` (and backwards-compatible ``faceguard.py``)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from face_lock.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_ENCODINGS_PATH,
+    DEFAULT_SNAPSHOTS_DIR,
+    LEGACY_ENCODINGS_PATH,
+    ConfigError,
+    load_config,
+    load_dotenv,
+)
+from face_lock.enrollment import run_cli_enrollment
+from face_lock.lockers import UnsupportedPlatformError, get_screen_locker
+from face_lock.monitor import PREVIEW_WIDTH, MonitorEngine, MonitorEvent
+from face_lock.notifier import TelegramNotifier
+from face_lock.recognizer import FaceEngineImportError, FaceRecognizer
+from face_lock.snapshots import SnapshotStore
+from face_lock.state_machine import GuardMode
+from face_lock.storage import (
+    BiometricStorageError,
+    delete_encodings,
+    has_legacy_encodings,
+    load_encodings,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser supporting all M2 flags."""
+    parser = argparse.ArgumentParser(
+        prog="face-lock",
+        description="FaceLock — local, privacy-first webcam screen locker.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[m.value for m in GuardMode],
+        default=None,
+        help="Protection mode: intruder_guard (default), shoulder_surf, or walk_away",
+    )
+    parser.add_argument(
+        "--walk-away-seconds",
+        type=float,
+        default=None,
+        help="Seconds of owner absence before auto-lock in walk_away mode (default 30.0)",
+    )
+    parser.add_argument(
+        "--enroll",
+        action="store_true",
+        help="Enroll (or re-enroll) your face with strict single-face validation",
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Delete saved face encodings (~/.face_lock/encodings.npz) and exit",
+    )
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help="Face match tolerance (default 0.55; lower = stricter)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="Seconds between idle camera checks (default 0.2)",
+    )
+    parser.add_argument(
+        "--streak",
+        type=int,
+        default=None,
+        help="Consecutive unknown frames to trigger lock (default 2)",
+    )
+    parser.add_argument(
+        "--owner-grace",
+        type=float,
+        default=None,
+        help=(
+            "Seconds after last owner sighting during which intruder locks are suppressed "
+            "(default 5.0)"
+        ),
+    )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        help="Run silently without showing the OpenCV preview window",
+    )
+    parser.add_argument(
+        "--test-telegram",
+        action="store_true",
+        help="Send a test Telegram alert using configured credentials and exit",
+    )
+    parser.add_argument(
+        "--camera",
+        type=int,
+        default=None,
+        help="Camera device index (default 0)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help=f"Path to JSON config file (default {DEFAULT_CONFIG_PATH})",
+    )
+    parser.add_argument(
+        "--encodings",
+        type=Path,
+        default=DEFAULT_ENCODINGS_PATH,
+        help=f"Path to .npz encodings file (default {DEFAULT_ENCODINGS_PATH})",
+    )
+    parser.add_argument(
+        "--snapshots-dir",
+        type=Path,
+        default=DEFAULT_SNAPSHOTS_DIR,
+        help=f"Directory for intruder snapshots (default {DEFAULT_SNAPSHOTS_DIR})",
+    )
+    return parser
+
+
+def _print_event(event: MonitorEvent) -> None:
+    prefixes = {
+        "snapshot_saved": "  📸",
+        "lock_triggered": "  🔒",
+        "lock_succeeded": "  ✓ ",
+        "lock_failed": "  ⚠ ",
+        "lock_cancelled": "  ✋",
+        "alert_sent": "  📨",
+        "alert_failed": "  ⚠ ",
+        "grace_suppressed": "  ⏳",
+        "paused_for_unlock": "  ⏸ ",
+        "resumed": "  ↺ ",
+        "camera_error": "  ⚠ ",
+    }
+    prefix = prefixes.get(event.kind)
+    if prefix is not None:
+        print(f"{prefix} {event.message}", flush=True)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint returning a process exit status code."""
+    load_dotenv()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.reset:
+        removed = delete_encodings(args.encodings)
+        if removed:
+            print(f"Deleted {args.encodings}")
+        else:
+            print("Nothing to delete.")
+        if has_legacy_encodings(LEGACY_ENCODINGS_PATH):
+            print(
+                f"Note: legacy pickle file still exists at {LEGACY_ENCODINGS_PATH} "
+                "(FaceLock never loads it; you may delete it manually)."
+            )
+        return 0
+
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.mode is not None:
+        config.mode = GuardMode(args.mode)
+    if args.walk_away_seconds is not None:
+        config.walk_away_seconds = args.walk_away_seconds
+    if args.tolerance is not None:
+        config.tolerance = args.tolerance
+    if args.interval is not None:
+        config.interval = args.interval
+    if args.streak is not None:
+        config.streak_limit = args.streak
+    if args.owner_grace is not None:
+        config.owner_grace = args.owner_grace
+    if args.camera is not None:
+        config.camera_index = args.camera
+    if args.no_preview:
+        config.show_preview = False
+
+    try:
+        config.validate()
+    except ConfigError as exc:
+        print(f"ERROR: Invalid CLI option: {exc}", file=sys.stderr)
+        return 1
+
+    if args.test_telegram:
+        notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+        if not notifier.is_configured:
+            print(
+                "ERROR: Telegram credentials not configured. Set FACEGUARD_TG_TOKEN and "
+                "FACEGUARD_TG_CHAT_ID in your environment, .env, or ~/.face_lock/config.json.",
+                file=sys.stderr,
+            )
+            return 1
+        result = notifier.send_test_alert()
+        if result.sent:
+            print("✅ Telegram test alert sent successfully.")
+            return 0
+        print(f"ERROR: Telegram test alert failed: {result.error}", file=sys.stderr)
+        return 1
+
+    if args.enroll:
+        try:
+            run_cli_enrollment(
+                encodings_path=args.encodings,
+                camera_index=config.camera_index,
+            )
+        except (FaceEngineImportError, RuntimeError, BiometricStorageError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    # Standard monitoring mode
+    try:
+        known_encodings = load_encodings(
+            args.encodings,
+            legacy_path=LEGACY_ENCODINGS_PATH if args.encodings == DEFAULT_ENCODINGS_PATH else None,
+        )
+    except BiometricStorageError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    recognizer = FaceRecognizer()
+    try:
+        recognizer.ensure_ready()
+    except FaceEngineImportError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        locker = get_screen_locker()
+    except UnsupportedPlatformError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    snapshot_store = SnapshotStore(
+        directory=args.snapshots_dir,
+        max_snapshots=config.max_snapshots,
+    )
+    notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+
+    engine = MonitorEngine(
+        known_encodings,
+        config,
+        recognizer=recognizer,
+        locker=locker,
+        snapshot_store=snapshot_store,
+        notifier=notifier,
+        on_event=_print_event,
+        annotate_preview=config.show_preview,
+    )
+
+    print("\n╔══════════════════════════════╗")
+    print("║    FaceLock — Monitoring     ║")
+    print("╚══════════════════════════════╝")
+    print(f"  Mode             : {config.mode.value}")
+    print(f"  Screen locker    : {locker.name}")
+    print(f"  Encodings loaded : {len(known_encodings)}")
+    print(f"  Tolerance        : {config.tolerance}  (lower = stricter)")
+    print(f"  Check interval   : {config.interval}s")
+    print(f"  Streak to lock   : {config.streak_limit} frames")
+    print(f"  Owner grace      : {config.owner_grace}s")
+    if config.mode == GuardMode.WALK_AWAY:
+        print(f"  Walk-away timeout: {config.walk_away_seconds}s")
+    print(f"  Preview window   : {'yes' if config.show_preview else 'no'}")
+    print(f"  Telegram alerts  : {'configured' if notifier.is_configured else 'off'}")
+    print("\nPress Ctrl+C to stop.\n")
+
+    engine.start(armed=True)
+    window_name = "FaceLock — Monitor"
+    window_created = False
+
+    try:
+        if config.show_preview:
+            import cv2
+
+            while engine.get_status().running:
+                frame = engine.get_latest_frame()
+                if frame is not None:
+                    if not window_created:
+                        cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+                        window_created = True
+                    h, w = frame.shape[:2]
+                    resized = cv2.resize(
+                        frame,
+                        (PREVIEW_WIDTH, max(1, int(h * PREVIEW_WIDTH / w))),
+                    )
+                    cv2.imshow(window_name, resized)
+                if cv2.waitKey(30) & 0xFF == ord("q"):
+                    break
+        else:
+            while engine.get_status().running:
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        print("\n\nMonitoring stopped. Goodbye.")
+    finally:
+        engine.stop()
+        if window_created:
+            import cv2
+
+            cv2.destroyAllWindows()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
