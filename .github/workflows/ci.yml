@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  repo-hygiene:
+    name: Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check for forbidden tracked files
+        shell: bash
+        run: |
+          set -euo pipefail
+          violations=()
+          while IFS= read -r -d '' file; do
+            lc="${file,,}"
+            if [[ "$lc" =~ (^|/)(claude|agents|plan|report|roadmap\.local)\.md$ ]] \
+              || [[ "$lc" =~ (^|/)\.agents/ ]] \
+              || { [[ "$lc" =~ (^|/)\.env(\..+)?$ ]] && [[ ! "$lc" =~ (^|/)\.env\.example$ ]]; } \
+              || [[ "$lc" =~ \.(pkl|npz|log)$ ]] \
+              || [[ "$lc" =~ (^|/)(\.faceguard_snapshots|snapshots|intruders)/ ]]; then
+              violations+=("$file")
+            fi
+          done < <(git ls-files -z)
+
+          if [ "${#violations[@]}" -gt 0 ]; then
+            echo "::error::Forbidden files are tracked in git:"
+            printf '  - %s\n' "${violations[@]}"
+            exit 1
+          fi
+          echo "OK: no forbidden scratchpad, secret, biometric, log, or snapshot files tracked."
+
+      - name: Verify LICENSE exists and is non-empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f LICENSE ] || [ ! -s LICENSE ]; then
+            echo "::error::LICENSE file is missing or empty."
+            exit 1
+          fi
+          echo "OK: LICENSE exists ($(wc -c < LICENSE | tr -d ' ') bytes)."
+
+  syntax-check:
+    name: Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile tracked Python files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' py_files < <(git ls-files -z '*.py')
+          if [ "${#py_files[@]}" -eq 0 ]; then
+            echo "No tracked .py files found."
+          else
+            printf 'py_compile: %s\n' "${py_files[@]}"
+            python -m py_compile "${py_files[@]}"
+            echo "OK: ${#py_files[@]} Python file(s) compiled cleanly."
+          fi
+
+      - name: Syntax-check tracked shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' sh_files < <(git ls-files -z '*.sh')
+          if [ "${#sh_files[@]}" -eq 0 ]; then
+            echo "No tracked .sh files found."
+          else
+            for f in "${sh_files[@]}"; do
+              echo "bash -n: $f"
+              bash -n "$f"
+            done
+            echo "OK: ${#sh_files[@]} shell script(s) passed bash -n."
+          fi

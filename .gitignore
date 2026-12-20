@@ -1,17 +1,32 @@
-# Credentials
+# Credentials & local secrets
 .env
+.env.*
+!.env.example
 
-# Face data (personal — each user enrolls their own)
+# Runtime biometric data, snapshots & logs
 *.pkl
-
-# Intruder snapshots (can be large)
+*.npz
 .faceguard_snapshots/
+intruders/
+snapshots/
+*.log
 
-# Python
+# Python caches, virtualenvs & build artifacts
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 .venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Agent / dev scratchpads & local state
+CLAUDE.md
+AGENTS.md
+PLAN.md
+REPORT.md
+ROADMAP.local.md
+.agents/
 
 # Editor / local tooling state
 .vscode/
