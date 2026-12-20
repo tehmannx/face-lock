@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from face_lock import enrollment as enrollment_mod
 from face_lock.enrollment import (
     EnrollmentSession,
     EnrollmentStatus,
+    run_cli_enrollment,
     validate_enrollment_frame,
 )
 from face_lock.storage import load_encodings
@@ -98,3 +102,52 @@ def test_enrollment_session_saves_only_valid_single_face_frames(tmp_path: Path) 
     session.save(path=out)
     loaded = load_encodings(out, legacy_path=None)
     assert loaded.shape == (2, 128)
+
+
+def test_run_cli_enrollment_bails_on_consecutive_camera_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    sleep_calls: list[float] = []
+    wait_calls = 0
+
+    class _FailingCap:
+        released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return False, None
+
+        def release(self) -> None:
+            self.released = True
+
+    cap = _FailingCap()
+
+    def fake_wait_key(ms: int) -> int:
+        nonlocal wait_calls
+        wait_calls += 1
+        return -1
+
+    fake_cv2 = SimpleNamespace(
+        WINDOW_AUTOSIZE=1,
+        VideoCapture=lambda idx: cap,
+        namedWindow=lambda name, flags: None,
+        waitKey=fake_wait_key,
+        destroyAllWindows=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    monkeypatch.setattr(enrollment_mod.time, "sleep", lambda s: sleep_calls.append(s))
+
+    with pytest.raises(RuntimeError, match="Camera read failed 3 consecutive times"):
+        run_cli_enrollment(
+            encodings_path=tmp_path / "encodings.npz",
+            detector=_StubDetector([], []),
+            max_consecutive_read_failures=3,
+        )
+
+    assert cap.released is True
+    assert wait_calls == 3
+    assert len(sleep_calls) == 2

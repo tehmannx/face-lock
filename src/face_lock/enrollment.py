@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -172,6 +173,7 @@ def run_cli_enrollment(
     encodings_path: Path = DEFAULT_ENCODINGS_PATH,
     camera_index: int = 0,
     detector: FaceDetectorProtocol | None = None,
+    max_consecutive_read_failures: int = 50,
 ) -> Path:
     """Interactive OpenCV CLI enrollment enforcing strict single-face capture."""
     import cv2
@@ -199,12 +201,23 @@ def run_cli_enrollment(
     window_name = "FaceLock — Enrollment"
     cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
     session = EnrollmentSession(detector=active_detector)
+    consecutive_failures = 0
 
     try:
         while True:
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
+                consecutive_failures += 1
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+                if consecutive_failures >= max_consecutive_read_failures:
+                    raise RuntimeError(
+                        f"Camera read failed {consecutive_failures} consecutive times "
+                        "during enrollment."
+                    )
+                time.sleep(0.05)
                 continue
+            consecutive_failures = 0
 
             rgb = _bgr_to_rgb(frame)
             locations = active_detector.detect_locations_rgb(rgb)

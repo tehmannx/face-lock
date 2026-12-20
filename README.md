@@ -43,7 +43,7 @@ While monitoring, press **Q** in the preview window or **Ctrl+C** in the termina
 | `--reset` | — | Delete saved face data (`~/.face_lock/encodings.npz`) and exit |
 | `--tolerance FLOAT` | `0.55` | Match strictness — lower is stricter |
 | `--interval FLOAT` | `0.2` | Seconds between recognition checks while idle (skipped while a streak is building) |
-| `--streak INT` | `2` | Consecutive unknown-face frames before locking |
+| `--streak INT` | `2` (`1` in `shoulder_surf`) | Consecutive unknown-face frames before locking |
 | `--owner-grace FLOAT` | `5.0` | Seconds after last owner sighting during which intruder locking is suppressed |
 | `--no-preview` | off | Run silently without the camera preview window |
 | `--test-telegram` | — | Send a test Telegram message to verify credentials and exit |
@@ -65,7 +65,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
    FACEGUARD_TG_CHAT_ID="123456789"
    ```
 
-`.env` is loaded automatically from the repository directory on startup (without overriding existing environment variables). It is listed in `.gitignore` and will never be committed. Alerts are sent **after** the screen locks so network latency never delays locking.
+`.env` is loaded automatically on startup from the project directory first, then `~/.face_lock/.env` (without overriding existing environment variables). For security, only `FACEGUARD_TG_TOKEN` and `FACEGUARD_TG_CHAT_ID` are read from `.env`. It is listed in `.gitignore` and will never be committed. Alerts are sent **after** the screen locks so network latency never delays locking.
 
 ## How It Works
 
@@ -85,7 +85,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
 | `~/.face_lock/encodings.npz` | Your enrolled face encodings (NumPy `.npz`, `allow_pickle=False`, `0o600` POSIX perms; deleted by `--reset`) |
 | `~/.face_lock/config.json` | Persisted application settings (`0o600` POSIX perms; `FACEGUARD_TG_*` env vars override JSON Telegram fields) |
 | `~/.face_lock/snapshots/` | Bounded intruder JPEGs (`intruder_YYYYMMDD_HHMMSS_ffffff.jpg`, `0o600` POSIX perms, max 50 FIFO) |
-| `.env` | Optional Telegram credentials in the repo directory (gitignored) |
+| `.env` / `~/.face_lock/.env` | Optional Telegram credentials (allowlisted to `FACEGUARD_TG_TOKEN` & `FACEGUARD_TG_CHAT_ID`; repo `.env` checked first, then `~/.face_lock/.env`) |
 
 > **Migrating from `v0.1`:** Legacy `~/.faceguard_encodings.pkl` files are never auto-loaded for security reasons. Run `face-lock --enroll` to generate `~/.face_lock/encodings.npz`.
 

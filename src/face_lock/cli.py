@@ -13,6 +13,7 @@ from face_lock.config import (
     DEFAULT_ENCODINGS_PATH,
     DEFAULT_SNAPSHOTS_DIR,
     LEGACY_ENCODINGS_PATH,
+    AppConfig,
     ConfigError,
     load_config,
     load_dotenv,
@@ -77,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--streak",
         type=int,
         default=None,
-        help="Consecutive unknown frames to trigger lock (default 2)",
+        help="Consecutive unknown frames to trigger lock (default 2; 1 in shoulder_surf mode)",
     )
     parser.add_argument(
         "--owner-grace",
@@ -144,6 +145,72 @@ def _print_event(event: MonitorEvent) -> None:
         print(f"{prefix} {event.message}", flush=True)
 
 
+def apply_cli_overrides(config: AppConfig, args: argparse.Namespace) -> AppConfig:
+    """Apply explicit CLI flag overrides onto ``config`` and validate the result."""
+    if args.mode is not None:
+        config.mode = GuardMode(args.mode)
+    if args.walk_away_seconds is not None:
+        config.walk_away_seconds = args.walk_away_seconds
+    if args.tolerance is not None:
+        config.tolerance = args.tolerance
+    if args.interval is not None:
+        config.interval = args.interval
+    if args.streak is not None:
+        if config.mode == GuardMode.SHOULDER_SURF:
+            config.shoulder_surf_streak = args.streak
+        else:
+            config.streak_limit = args.streak
+    if args.owner_grace is not None:
+        config.owner_grace = args.owner_grace
+    if args.camera is not None:
+        config.camera_index = args.camera
+    if args.no_preview:
+        config.show_preview = False
+
+    config.validate()
+    return config
+
+
+def format_startup_banner(
+    config: AppConfig,
+    *,
+    locker_name: str,
+    encodings_count: int,
+    telegram_configured: bool,
+) -> str:
+    """Format the CLI startup summary reflecting the active mode's effective thresholds."""
+    effective_streak = (
+        config.shoulder_surf_streak
+        if config.mode == GuardMode.SHOULDER_SURF
+        else config.streak_limit
+    )
+    lines = [
+        "",
+        "╔══════════════════════════════╗",
+        "║    FaceLock — Monitoring     ║",
+        "╚══════════════════════════════╝",
+        f"  Mode             : {config.mode.value}",
+        f"  Screen locker    : {locker_name}",
+        f"  Encodings loaded : {encodings_count}",
+        f"  Tolerance        : {config.tolerance}  (lower = stricter)",
+        f"  Check interval   : {config.interval}s",
+        f"  Streak to lock   : {effective_streak} frames",
+        f"  Owner grace      : {config.owner_grace}s",
+    ]
+    if config.mode == GuardMode.WALK_AWAY:
+        lines.append(f"  Walk-away timeout: {config.walk_away_seconds}s")
+    lines.extend(
+        [
+            f"  Preview window   : {'yes' if config.show_preview else 'no'}",
+            f"  Telegram alerts  : {'configured' if telegram_configured else 'off'}",
+            "",
+            "Press Ctrl+C to stop.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning a process exit status code."""
     load_dotenv()
@@ -169,25 +236,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    if args.mode is not None:
-        config.mode = GuardMode(args.mode)
-    if args.walk_away_seconds is not None:
-        config.walk_away_seconds = args.walk_away_seconds
-    if args.tolerance is not None:
-        config.tolerance = args.tolerance
-    if args.interval is not None:
-        config.interval = args.interval
-    if args.streak is not None:
-        config.streak_limit = args.streak
-    if args.owner_grace is not None:
-        config.owner_grace = args.owner_grace
-    if args.camera is not None:
-        config.camera_index = args.camera
-    if args.no_preview:
-        config.show_preview = False
-
     try:
-        config.validate()
+        apply_cli_overrides(config, args)
     except ConfigError as exc:
         print(f"ERROR: Invalid CLI option: {exc}", file=sys.stderr)
         return 1
@@ -259,21 +309,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         annotate_preview=config.show_preview,
     )
 
-    print("\n╔══════════════════════════════╗")
-    print("║    FaceLock — Monitoring     ║")
-    print("╚══════════════════════════════╝")
-    print(f"  Mode             : {config.mode.value}")
-    print(f"  Screen locker    : {locker.name}")
-    print(f"  Encodings loaded : {len(known_encodings)}")
-    print(f"  Tolerance        : {config.tolerance}  (lower = stricter)")
-    print(f"  Check interval   : {config.interval}s")
-    print(f"  Streak to lock   : {config.streak_limit} frames")
-    print(f"  Owner grace      : {config.owner_grace}s")
-    if config.mode == GuardMode.WALK_AWAY:
-        print(f"  Walk-away timeout: {config.walk_away_seconds}s")
-    print(f"  Preview window   : {'yes' if config.show_preview else 'no'}")
-    print(f"  Telegram alerts  : {'configured' if notifier.is_configured else 'off'}")
-    print("\nPress Ctrl+C to stop.\n")
+    print(
+        format_startup_banner(
+            config,
+            locker_name=locker.name,
+            encodings_count=len(known_encodings),
+            telegram_configured=notifier.is_configured,
+        )
+    )
 
     engine.start(armed=True)
     window_name = "FaceLock — Monitor"
@@ -295,8 +338,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         (PREVIEW_WIDTH, max(1, int(h * PREVIEW_WIDTH / w))),
                     )
                     cv2.imshow(window_name, resized)
-                if cv2.waitKey(30) & 0xFF == ord("q"):
-                    break
+                if window_created:
+                    if cv2.waitKey(30) & 0xFF == ord("q"):
+                        break
+                else:
+                    time.sleep(0.03)
         else:
             while engine.get_status().running:
                 time.sleep(0.2)

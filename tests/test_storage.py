@@ -161,3 +161,59 @@ def test_delete_encodings_and_no_pickle_import_in_storage(tmp_path: Path) -> Non
 
     # Defense-in-depth: storage module must never import pickle.
     assert "pickle" not in storage.__dict__
+
+
+def test_corrupted_compressed_npz_raises_biometric_storage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+    import zlib
+
+    npz_path = tmp_path / "compressed.npz"
+    np.savez_compressed(npz_path, encodings=_sample_encodings(2))
+
+    # Corrupt compressed deflate payload bytes inside the zip entry while keeping zip structure.
+    raw = bytearray(npz_path.read_bytes())
+    with zipfile.ZipFile(npz_path, "r") as zf:
+        info = zf.getinfo("encodings.npy")
+        local_name_len = int.from_bytes(
+            raw[info.header_offset + 26 : info.header_offset + 28], "little"
+        )
+        local_extra_len = int.from_bytes(
+            raw[info.header_offset + 28 : info.header_offset + 30], "little"
+        )
+        data_offset = info.header_offset + 30 + local_name_len + local_extra_len
+        comp_size = info.compress_size
+    corrupted = tmp_path / "corrupted_zlib.npz"
+    mid = data_offset + comp_size // 2
+    for idx in range(mid, min(mid + 32, data_offset + comp_size)):
+        raw[idx] ^= 0xFF
+    corrupted.write_bytes(bytes(raw))
+
+    with pytest.raises(BiometricStorageError):
+        load_encodings(corrupted, legacy_path=None)
+
+    # Also verify explicit zlib.error and NotImplementedError during extraction are caught.
+    class _FailingArchive:
+        files = ["encodings"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __getitem__(self, key):
+            raise zlib.error("Error -3 while decompressing data: invalid stored block lengths")
+
+    monkeypatch.setattr(storage.np, "load", lambda *a, **k: _FailingArchive())
+    with pytest.raises(BiometricStorageError):
+        load_encodings(npz_path, legacy_path=None)
+
+    class _UnsupportedCompressionArchive(_FailingArchive):
+        def __getitem__(self, key):
+            raise NotImplementedError("compression type 99")
+
+    monkeypatch.setattr(storage.np, "load", lambda *a, **k: _UnsupportedCompressionArchive())
+    with pytest.raises(BiometricStorageError):
+        load_encodings(npz_path, legacy_path=None)

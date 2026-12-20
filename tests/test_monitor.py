@@ -7,8 +7,9 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
-from face_lock.config import AppConfig
+from face_lock.config import AppConfig, ConfigError
 from face_lock.lockers import LockResult
 from face_lock.monitor import MonitorEngine, MonitorEvent
 from face_lock.notifier import NotificationResult
@@ -347,3 +348,221 @@ def test_walk_away_locks_without_snapshot_or_telegram_alert(tmp_path: Path) -> N
 
     assert alert_called is False
     assert snaps.list_snapshots() == []
+
+
+def test_default_unlock_wait_respects_locker_is_screen_locked(tmp_path: Path) -> None:
+    lock_states = iter([True, True, False])
+    probe_calls = 0
+    cameras_created: list[_FakeCamera] = []
+    resumed_event = threading.Event()
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        cam = _FakeCamera(opened=True, read_ok=True)
+        cameras_created.append(cam)
+        return cam
+
+    class _StateCheckingLocker:
+        @property
+        def name(self) -> str:
+            return "windows"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="windows", method="user32.LockWorkStation")
+
+        def is_screen_locked(self) -> bool | None:
+            nonlocal probe_calls
+            probe_calls += 1
+            return next(lock_states, False)
+
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01, lock_cooldown=60.0),
+        recognizer=_FakeRecognizer(unknown_analysis, full_res_confirm=(True, False)),  # type: ignore[arg-type]
+        locker=_StateCheckingLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=camera_factory,
+        on_event=lambda ev: resumed_event.set() if ev.kind == "resumed" else None,
+        annotate_preview=False,
+        unlock_initial_delay=0.0,
+        unlock_poll_interval=0.02,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert resumed_event.wait(timeout=3.0)
+        assert probe_calls >= 3
+        assert _wait_until(lambda: len(cameras_created) >= 2)
+        assert cameras_created[0].released is True
+    finally:
+        engine.stop()
+
+
+def test_camera_error_auto_recovers_by_stopping_and_reopening_camera(tmp_path: Path) -> None:
+    cameras_created: list[_FakeCamera] = []
+    saw_error = threading.Event()
+    recovered = threading.Event()
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        # First camera fails all reads; second camera works (simulates USB replug / wake).
+        read_ok = len(cameras_created) >= 1
+        cam = _FakeCamera(opened=True, read_ok=read_ok)
+        cameras_created.append(cam)
+        return cam
+
+    def on_event(ev: MonitorEvent) -> None:
+        if ev.kind == "camera_error":
+            saw_error.set()
+        if (
+            ev.kind == "state_changed"
+            and ev.details.get("old_state") == "camera_error"
+            and ev.details.get("new_state") == "armed"
+        ):
+            recovered.set()
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    owner_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=True, min_distance=0.2),),
+        owner_present=True,
+        unknown_present=False,
+        face_count=1,
+    )
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(interval=0.01, camera_error_threshold=2),
+        recognizer=_FakeRecognizer(owner_analysis, full_res_confirm=(False, True)),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=camera_factory,
+        on_event=on_event,
+        annotate_preview=False,
+        camera_retry_backoff=0.05,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert saw_error.wait(timeout=3.0)
+        assert recovered.wait(timeout=3.0)
+        assert engine.get_status().state == EngineState.ARMED
+        assert len(cameras_created) >= 2
+        assert cameras_created[0].released is True
+    finally:
+        engine.stop()
+
+
+def test_update_settings_and_set_mode_are_atomic_on_invalid_input(tmp_path: Path) -> None:
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(
+            mode=GuardMode.INTRUDER_GUARD,
+            tolerance=0.55,
+            owner_grace=5.0,
+            walk_away_seconds=30.0,
+            streak_limit=2,
+        ),
+        recognizer=_FakeRecognizer(
+            AnalysisResult((), False, False, 0),
+            full_res_confirm=(False, False),
+        ),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+    )
+
+    # Valid tolerance paired with invalid walk_away_seconds must roll back ALL changes.
+    with pytest.raises(ConfigError):
+        engine.update_settings(tolerance=0.40, walk_away_seconds=-5.0)
+
+    status = engine.get_status()
+    assert status.tolerance == 0.55
+    assert status.walk_away_seconds == 30.0
+    assert status.mode == GuardMode.INTRUDER_GUARD
+    assert status.streak_limit == 2
+
+    with pytest.raises(ConfigError):
+        engine.set_mode("not_a_mode")  # type: ignore[arg-type]
+    assert engine.get_status().mode == GuardMode.INTRUDER_GUARD
+
+
+def test_stop_timeout_prevents_concurrent_double_start(tmp_path: Path) -> None:
+    entered_block = threading.Event()
+    release_block = threading.Event()
+
+    class _BlockingRecognizer:
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            entered_block.set()
+            release_block.wait(timeout=5.0)
+            return AnalysisResult((), False, False, 0)
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            return False, False
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(interval=0.01),
+        recognizer=_BlockingRecognizer(),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert entered_block.wait(timeout=3.0)
+        # stop() times out while worker is still blocked in analyze_frame.
+        engine.stop(timeout=0.05)
+
+        # Must refuse a concurrent start() while prior worker thread is still alive.
+        with pytest.raises(RuntimeError, match="still alive"):
+            engine.start(armed=True)
+    finally:
+        release_block.set()
+        engine.stop(timeout=3.0)
+
+    # Once prior thread cleanly exited, restarting with a fresh per-run stop_event works.
+    assert engine.get_status().running is False
+    engine.start(armed=True)
+    try:
+        assert engine.get_status().running is True
+    finally:
+        engine.stop(timeout=3.0)

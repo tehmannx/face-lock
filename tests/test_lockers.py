@@ -15,7 +15,7 @@ from face_lock.lockers import (
 )
 from face_lock.lockers.linux import LINUX_LOCK_COMMANDS, LinuxScreenLocker
 from face_lock.lockers.macos import MACOS_LOCK_COMMANDS, MacOSScreenLocker
-from face_lock.lockers.windows import WindowsScreenLocker
+from face_lock.lockers.windows import DESKTOP_SWITCHDESKTOP, WindowsScreenLocker
 
 
 class TestLockerFactory:
@@ -64,9 +64,47 @@ class TestWindowsScreenLocker:
 
     def test_handles_missing_windll_on_non_windows(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("face_lock.lockers.windows.ctypes", SimpleNamespace())
-        result = WindowsScreenLocker().lock()
+        locker = WindowsScreenLocker()
+        result = locker.lock()
         assert result.success is False
         assert "not available" in result.error
+        assert locker.is_screen_locked() is None
+
+    def test_loads_user32_with_use_last_error_and_detects_lock_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        win_dll_calls: list[tuple[tuple, dict]] = []
+        mock_user32 = MagicMock()
+        mock_user32.LockWorkStation.return_value = 0
+        mock_user32.OpenInputDesktop.side_effect = [0, 0x1234]
+
+        def fake_win_dll(*args, **kwargs):
+            win_dll_calls.append((args, kwargs))
+            return mock_user32
+
+        fake_ctypes = SimpleNamespace(
+            WinDLL=fake_win_dll,
+            c_bool=object(),
+            c_uint32=object(),
+            c_void_p=object(),
+            get_last_error=lambda: 5,
+        )
+        monkeypatch.setattr("face_lock.lockers.windows.ctypes", fake_ctypes)
+
+        locker = WindowsScreenLocker()
+        lock_res = locker.lock()
+        assert lock_res.success is False
+        assert "last_error=5" in lock_res.error
+        assert win_dll_calls == [(("user32",), {"use_last_error": True})]
+
+        # OpenInputDesktop returns 0 -> locked (True), CloseDesktop NOT called.
+        assert locker.is_screen_locked() is True
+        mock_user32.OpenInputDesktop.assert_called_with(0, False, DESKTOP_SWITCHDESKTOP)
+        mock_user32.CloseDesktop.assert_not_called()
+
+        # OpenInputDesktop returns non-zero handle -> unlocked (False) & CloseDesktop called.
+        assert locker.is_screen_locked() is False
+        mock_user32.CloseDesktop.assert_called_once_with(0x1234)
 
 
 class TestLinuxScreenLocker:
@@ -120,6 +158,65 @@ class TestLinuxScreenLocker:
         assert "loginctl" in result.error
         assert "xdg-screensaver" in result.error
         assert "gnome-screensaver-command" in result.error
+
+    def test_is_screen_locked_loginctl_yes_no_and_session_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        called_cmds: list[list[str]] = []
+        outputs = iter([b"yes\n", b"no\n"])
+
+        def fake_run(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            called_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, next(outputs), b"")
+
+        monkeypatch.setenv("XDG_SESSION_ID", "42")
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_run)
+
+        locker = LinuxScreenLocker()
+        assert locker.is_screen_locked() is True
+        assert locker.is_screen_locked() is False
+        assert called_cmds == [
+            ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"],
+            ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"],
+        ]
+
+    def test_is_screen_locked_falls_back_to_xdg_and_gnome(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("XDG_SESSION_ID", raising=False)
+
+        # Fallback to xdg-screensaver status.
+        def fake_xdg(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            if cmd[0] == "loginctl":
+                assert cmd[2] == "auto"
+                raise FileNotFoundError("loginctl")
+            if cmd == ["xdg-screensaver", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, b"Screensaver is enabled\n", b"")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_xdg)
+        assert LinuxScreenLocker().is_screen_locked() is True
+
+        # Fallback to gnome-screensaver-command -q.
+        def fake_gnome(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            if cmd[0] in {"loginctl", "xdg-screensaver"}:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"unsupported")
+            if cmd == ["gnome-screensaver-command", "-q"]:
+                return subprocess.CompletedProcess(cmd, 0, b"The screensaver is inactive\n", b"")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_gnome)
+        assert LinuxScreenLocker().is_screen_locked() is False
+
+        # All fail -> returns None.
+        monkeypatch.setattr(
+            "face_lock.lockers.linux.subprocess.run",
+            lambda cmd, **kw: (_ for _ in ()).throw(FileNotFoundError(cmd[0])),
+        )
+        assert LinuxScreenLocker().is_screen_locked() is None
 
 
 class TestMacOSScreenLocker:
@@ -176,3 +273,19 @@ class TestMacOSScreenLocker:
         assert result.success is True
         assert result.method == "CGSession"
         assert len(called_cmds) == 1
+
+    def test_macos_is_screen_locked_uses_subprocess_camera_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        return_codes = iter([1, 0])
+
+        def fake_run(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            assert cmd[1] == "-c"
+            assert cmd[3] == "2"
+            return subprocess.CompletedProcess(cmd, next(return_codes), b"", b"")
+
+        monkeypatch.setattr("face_lock.lockers.macos.subprocess.run", fake_run)
+        locker = MacOSScreenLocker()
+        assert locker.is_screen_locked(camera_index=2) is True
+        assert locker.is_screen_locked(camera_index=2) is False

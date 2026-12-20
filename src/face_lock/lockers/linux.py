@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 from face_lock.lockers import LockResult
@@ -58,3 +59,45 @@ class LinuxScreenLocker:
             locker=self.name,
             error="; ".join(errors) if errors else "All Linux lock methods failed.",
         )
+
+    def _run_probe(self, cmd: list[str]) -> str | None:
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+                shell=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        return (result.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+
+    def is_screen_locked(self) -> bool | None:
+        """Query Linux desktop lock state via loginctl, xdg-screensaver, or gnome-screensaver."""
+        session_id = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
+        hint = self._run_probe(
+            ["loginctl", "show-session", session_id, "-p", "LockedHint", "--value"]
+        )
+        if hint == "yes":
+            return True
+        if hint == "no":
+            return False
+
+        xdg_status = self._run_probe(["xdg-screensaver", "status"])
+        if xdg_status is not None:
+            if "enabled" in xdg_status:
+                return True
+            if "disabled" in xdg_status:
+                return False
+
+        gnome_status = self._run_probe(["gnome-screensaver-command", "-q"])
+        if gnome_status is not None:
+            if "is inactive" in gnome_status:
+                return False
+            if "is active" in gnome_status:
+                return True
+
+        return None

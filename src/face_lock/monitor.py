@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from face_lock.config import AppConfig
+from face_lock.config import AppConfig, ConfigError
 from face_lock.lockers import LockResult, ScreenLocker, get_screen_locker
+from face_lock.lockers.macos import MacOSScreenLocker
 from face_lock.notifier import TelegramNotifier
 from face_lock.recognizer import AnalysisResult, FaceRecognizer
 from face_lock.snapshots import SnapshotStore
@@ -33,16 +32,6 @@ from face_lock.storage import validate_encodings_array
 logger = logging.getLogger(__name__)
 
 PREVIEW_WIDTH: int = 320
-
-# Probe script run in a subprocess on macOS — keeps OpenCV camera access off the
-# main/monitor thread during lock wait to avoid AVFoundation cross-thread issues.
-_MACOS_CAMERA_PROBE = (
-    "import cv2, sys; "
-    "c = cv2.VideoCapture(int(sys.argv[1])); "
-    "ret, _ = c.read(); "
-    "c.release(); "
-    "sys.exit(0 if ret else 1)"
-)
 
 
 class _FrameGrabber:
@@ -280,9 +269,10 @@ class MonitorEngine:
         annotate_preview: bool = True,
         unlock_initial_delay: float = 3.0,
         unlock_poll_interval: float = 2.0,
+        camera_retry_backoff: float = 1.0,
     ) -> None:
         self._known_encodings = validate_encodings_array(known_encodings)
-        self._config = config if config is not None else AppConfig()
+        self._config = replace(config) if config is not None else AppConfig()
         self._config.validate()
 
         self._recognizer = recognizer if recognizer is not None else FaceRecognizer()
@@ -305,14 +295,14 @@ class MonitorEngine:
         self._camera_factory = (
             _default_camera_factory if camera_factory is None else camera_factory
         )
-        self._custom_camera_factory = camera_factory is not None
         self._unlock_waiter = unlock_waiter
         self._annotate_preview = annotate_preview
         self._unlock_initial_delay = unlock_initial_delay
         self._unlock_poll_interval = unlock_poll_interval
+        self._camera_retry_backoff = max(0.01, camera_retry_backoff)
 
         self._lock = threading.RLock()
-        self._stop_event = threading.Event()
+        self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._running = False
         self._paused_for_lock = False
@@ -364,11 +354,18 @@ class MonitorEngine:
         )
 
     def start(self, *, armed: bool = True) -> None:
-        """Start the monitoring background thread."""
+        """Start the monitoring background thread with a fresh per-run ``stop_event``."""
         with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError(
+                    "Previous MonitorEngine worker thread is still alive; "
+                    "cannot start a concurrent monitor."
+                )
             if self._running:
                 raise RuntimeError("MonitorEngine is already running.")
-            self._stop_event.clear()
+
+            stop_event = threading.Event()
+            self._stop_event = stop_event
             self._paused_for_lock = False
             self._last_error = ""
             if armed:
@@ -378,6 +375,7 @@ class MonitorEngine:
             self._running = True
             self._thread = threading.Thread(
                 target=self._run_loop,
+                args=(stop_event,),
                 name="face-lock-monitor",
                 daemon=True,
             )
@@ -385,18 +383,38 @@ class MonitorEngine:
         self._emit("started", "MonitorEngine started.", armed=armed)
 
     def stop(self, timeout: float = 5.0) -> None:
-        """Signal the monitoring loop to stop and wait cleanly for camera release."""
+        """Signal the monitoring loop to stop and wait cleanly for camera release.
+
+        If the worker thread is still alive after ``timeout`` (e.g., blocked in
+        network or OS subprocess I/O), the thread reference is retained so a
+        subsequent ``start()`` refuses to launch a second concurrent worker.
+        """
         with self._lock:
             thread = self._thread
-            self._stop_event.set()
+            stop_event = self._stop_event
+            if stop_event is not None:
+                stop_event.set()
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+
+        still_alive = thread is not None and thread.is_alive()
         with self._lock:
-            self._running = False
-            self._paused_for_lock = False
-            self._thread = None
-            self._latest_frame = None
-        self._emit("stopped", "MonitorEngine stopped.")
+            if not still_alive:
+                self._running = False
+                self._paused_for_lock = False
+                self._thread = None
+                self._stop_event = None
+                self._latest_frame = None
+
+        if still_alive:
+            logger.warning("MonitorEngine worker thread did not exit within %.1fs.", timeout)
+            self._emit(
+                "stop_timeout",
+                f"MonitorEngine worker thread did not exit within {timeout:.1f}s.",
+                timeout=timeout,
+            )
+        else:
+            self._emit("stopped", "MonitorEngine stopped.")
 
     def arm(self) -> None:
         """Arm the guard state machine."""
@@ -411,10 +429,13 @@ class MonitorEngine:
         self._emit("disarmed", "Guard disarmed.")
 
     def set_mode(self, mode: GuardMode) -> None:
-        """Change operating guard mode dynamically (thread-safe)."""
+        """Change operating guard mode atomically and thread-safely."""
+        if not isinstance(mode, GuardMode):
+            raise ConfigError(f"mode must be a GuardMode, got {mode!r}")
         with self._lock:
-            self._config.mode = mode
-            self._sm.set_mode(mode, self._clock())
+            candidate = replace(self._config, mode=mode)
+            self._sm.set_mode(candidate.mode, self._clock())
+            self._config = candidate
         self._emit("mode_changed", f"Guard mode changed to {mode.value}.", mode=mode.value)
 
     def update_settings(
@@ -427,22 +448,32 @@ class MonitorEngine:
         shoulder_surf_streak: int | None = None,
         mode: GuardMode | None = None,
     ) -> None:
-        """Update runtime sensitivity/mode parameters dynamically (ready for Milestone 3 UI)."""
+        """Atomically validate and apply runtime sensitivity/mode parameters."""
         with self._lock:
+            updates: dict[str, Any] = {}
             if tolerance is not None:
-                self._config.tolerance = tolerance
+                updates["tolerance"] = tolerance
             if owner_grace is not None:
-                self._config.owner_grace = owner_grace
+                updates["owner_grace"] = owner_grace
             if walk_away_seconds is not None:
-                self._config.walk_away_seconds = walk_away_seconds
+                updates["walk_away_seconds"] = walk_away_seconds
             if streak_limit is not None:
-                self._config.streak_limit = streak_limit
+                updates["streak_limit"] = streak_limit
             if shoulder_surf_streak is not None:
-                self._config.shoulder_surf_streak = shoulder_surf_streak
+                updates["shoulder_surf_streak"] = shoulder_surf_streak
             if mode is not None:
-                self._config.mode = mode
-            self._config.validate()
-            self._sm.update_config(self._config.to_state_machine_config(), self._clock())
+                if not isinstance(mode, GuardMode):
+                    raise ConfigError(f"mode must be a GuardMode, got {mode!r}")
+                updates["mode"] = mode
+
+            if not updates:
+                return
+
+            # Validate candidate BEFORE swapping live config or state machine.
+            candidate = replace(self._config, **updates)
+            sm_config = candidate.to_state_machine_config()
+            self._sm.update_config(sm_config, self._clock())
+            self._config = candidate
 
     def get_status(self) -> MonitorStatus:
         """Return an immutable snapshot of current engine status."""
@@ -511,40 +542,43 @@ class MonitorEngine:
 
         return _FrameGrabber(cap)
 
+    def _query_os_lock_state(self) -> bool | None:
+        """Query the active ``ScreenLocker`` for real OS lock state."""
+        if isinstance(self._locker, MacOSScreenLocker):
+            return self._locker.is_screen_locked(camera_index=self._config.camera_index)
+        checker = getattr(self._locker, "is_screen_locked", None)
+        if checker is None:
+            return None
+        try:
+            return checker()
+        except Exception:
+            return None
+
+    def _probe_camera_readable(self) -> bool:
+        cap = None
+        try:
+            cap = self._camera_factory(self._config.camera_index)
+            if cap is not None and cap.isOpened():
+                ret, _ = cap.read()
+                return bool(ret)
+            return False
+        except Exception:
+            return False
+        finally:
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+
     def _default_wait_for_unlock(self, stop_event: threading.Event) -> bool:
-        """Wait until the camera becomes readable again after locking (interruptible)."""
+        """Wait until the OS reports the desktop is unlocked (interruptible via ``stop_event``)."""
         if self._unlock_initial_delay > 0 and stop_event.wait(self._unlock_initial_delay):
             return False
 
         while not stop_event.is_set():
-            readable = False
-            if sys.platform == "darwin" and not self._custom_camera_factory:
-                try:
-                    proc = subprocess.run(
-                        [sys.executable, "-c", _MACOS_CAMERA_PROBE, str(self._config.camera_index)],
-                        capture_output=True,
-                        timeout=10,
-                        check=False,
-                        shell=False,
-                    )
-                    readable = proc.returncode == 0
-                except Exception:
-                    readable = False
-            else:
-                cap = None
-                try:
-                    cap = self._camera_factory(self._config.camera_index)
-                    if cap is not None and cap.isOpened():
-                        ret, _ = cap.read()
-                        readable = bool(ret)
-                except Exception:
-                    readable = False
-                finally:
-                    if cap is not None:
-                        with contextlib.suppress(Exception):
-                            cap.release()
-
-            if readable:
+            locked = self._query_os_lock_state()
+            if locked is False:
+                return True
+            if locked is None and self._probe_camera_readable():
                 return True
             if stop_event.wait(max(0.05, self._unlock_poll_interval)):
                 return False
@@ -645,22 +679,36 @@ class MonitorEngine:
 
         return lock_result.success
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, stop_event: threading.Event) -> None:
         grabber: _FrameGrabber | None = None
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 if grabber is None:
                     grabber = self._open_grabber()
                     if grabber is None:
-                        self._stop_event.wait(0.2)
+                        with self._lock:
+                            in_error = self._sm.state == EngineState.CAMERA_ERROR
+                        backoff = self._camera_retry_backoff if in_error else 0.2
+                        stop_event.wait(backoff)
                         continue
                     grabber.wait_ready(timeout=1.0)
 
                 ret, frame = grabber.read()
                 if not ret or frame is None:
                     with self._lock:
-                        self._sm.record_camera_error(self._clock(), "Camera frame read failed")
-                    self._stop_event.wait(0.05)
+                        err_transition = self._sm.record_camera_error(
+                            self._clock(), "Camera frame read failed"
+                        )
+                    if err_transition.state == EngineState.CAMERA_ERROR:
+                        # Release stalled capture so replugging USB camera or waking
+                        # from sleep can reopen cleanly on the next iteration.
+                        grabber.stop()
+                        grabber = None
+                        with self._lock:
+                            self._latest_frame = None
+                        stop_event.wait(self._camera_retry_backoff)
+                        continue
+                    stop_event.wait(0.05)
                     continue
 
                 with self._lock:
@@ -680,7 +728,7 @@ class MonitorEngine:
                     )
                     with self._lock:
                         self._latest_frame = preview
-                    self._stop_event.wait(max(0.05, interval))
+                    stop_event.wait(max(0.05, interval))
                     continue
 
                 clean_frame = frame
@@ -692,8 +740,15 @@ class MonitorEngine:
                     err = f"Frame recognition error: {type(exc).__name__}: {exc}"
                     with self._lock:
                         self._last_error = err
-                        self._sm.record_camera_error(self._clock(), err)
-                    self._stop_event.wait(0.1)
+                        err_transition = self._sm.record_camera_error(self._clock(), err)
+                    if err_transition.state == EngineState.CAMERA_ERROR:
+                        grabber.stop()
+                        grabber = None
+                        with self._lock:
+                            self._latest_frame = None
+                        stop_event.wait(self._camera_retry_backoff)
+                        continue
+                    stop_event.wait(0.1)
                     continue
 
                 obs = FrameObservation(
@@ -732,7 +787,7 @@ class MonitorEngine:
 
                 if transition.action is not None:
                     locked = self._handle_lock_action(transition.action, clean_frame)
-                    if locked and not self._stop_event.is_set():
+                    if locked and not stop_event.is_set():
                         # Pause camera cleanly during lock and reopen capture on unlock
                         # (NO os.execv, so Milestone 3's web UI + tray stay alive).
                         with self._lock:
@@ -750,12 +805,12 @@ class MonitorEngine:
                             if self._unlock_waiter is not None
                             else self._default_wait_for_unlock
                         )
-                        unlocked = waiter(self._stop_event)
+                        unlocked = waiter(stop_event)
                         with self._lock:
                             self._paused_for_lock = False
-                            if unlocked and not self._stop_event.is_set():
+                            if unlocked and not stop_event.is_set():
                                 self._sm.reset_timers_after_unlock(self._clock())
-                        if unlocked and not self._stop_event.is_set():
+                        if unlocked and not stop_event.is_set():
                             self._emit(
                                 "resumed",
                                 "Screen unlocked — reopening camera and resuming.",
@@ -764,10 +819,14 @@ class MonitorEngine:
 
                 # Skip idle interval while building an unknown-face streak for fast reaction.
                 if transition.unknown_streak == 0 and interval > 0:
-                    self._stop_event.wait(interval)
+                    stop_event.wait(interval)
         finally:
             if grabber is not None:
                 grabber.stop()
             with self._lock:
-                self._running = False
-                self._paused_for_lock = False
+                if self._stop_event is stop_event:
+                    self._running = False
+                    self._paused_for_lock = False
+                    self._thread = None
+                    self._stop_event = None
+                    self._latest_frame = None

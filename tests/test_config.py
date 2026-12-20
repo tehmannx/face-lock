@@ -8,11 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from face_lock import config as config_mod
 from face_lock.config import (
     ENV_TG_CHAT_ID,
     ENV_TG_TOKEN,
     AppConfig,
     ConfigError,
+    ensure_private_dir,
     load_config,
     load_dotenv,
     save_config,
@@ -115,3 +117,95 @@ def test_load_dotenv_preserves_existing_env(
     assert loaded_path == dotenv
     assert os.environ["FACEGUARD_TG_TOKEN"] == "already_set"
     assert os.environ["FACEGUARD_TG_CHAT_ID"] == "111222"
+
+
+def test_load_dotenv_allowlists_only_telegram_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "\n".join(
+            [
+                "LD_PRELOAD=/tmp/evil.so",
+                "PYTHONPATH=/tmp/evil_py",
+                "HTTPS_PROXY=http://attacker.example:8080",
+                "CUSTOM_UNRELATED_VAR=1",
+                'FACEGUARD_TG_TOKEN="safe_token"',
+                'FACEGUARD_TG_CHAT_ID="555"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "LD_PRELOAD",
+        "PYTHONPATH",
+        "HTTPS_PROXY",
+        "CUSTOM_UNRELATED_VAR",
+        ENV_TG_TOKEN,
+        ENV_TG_CHAT_ID,
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    assert load_dotenv(dotenv) == dotenv
+    assert os.environ[ENV_TG_TOKEN] == "safe_token"
+    assert os.environ[ENV_TG_CHAT_ID] == "555"
+    assert "LD_PRELOAD" not in os.environ
+    assert "PYTHONPATH" not in os.environ
+    assert "HTTPS_PROXY" not in os.environ
+    assert "CUSTOM_UNRELATED_VAR" not in os.environ
+
+
+def test_load_dotenv_survives_binary_or_unreadable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary_env = tmp_path / ".env"
+    binary_env.write_bytes(b"\xff\xfe\x00\x80invalid_utf8")
+    assert load_dotenv(binary_env) is None
+
+    unreadable_env = tmp_path / "unreadable.env"
+    unreadable_env.write_text("FACEGUARD_TG_TOKEN=abc\n", encoding="utf-8")
+
+    def raise_perm_error(self, *args, **kwargs):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "read_text", raise_perm_error)
+    assert load_dotenv(unreadable_env) is None
+
+
+def test_load_dotenv_ignores_cwd_and_prefers_repo_then_user_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd_dir = tmp_path / "untrusted_cwd"
+    cwd_dir.mkdir()
+    (cwd_dir / ".env").write_text("FACEGUARD_TG_TOKEN=from_cwd\n", encoding="utf-8")
+
+    user_dir = tmp_path / "home_face_lock"
+    user_dir.mkdir()
+    user_env = user_dir / ".env"
+    user_env.write_text("FACEGUARD_TG_TOKEN=from_user_dir\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.delenv(ENV_TG_TOKEN, raising=False)
+    monkeypatch.setattr(
+        config_mod,
+        "_default_dotenv_candidates",
+        lambda: [tmp_path / "missing_repo" / ".env", user_env],
+    )
+
+    loaded = load_dotenv()
+    assert loaded == user_env
+    assert os.environ[ENV_TG_TOKEN] == "from_user_dir"
+
+
+def test_ensure_private_dir_secures_newly_created_parent_and_child(tmp_path: Path) -> None:
+    parent_dir = tmp_path / ".face_lock"
+    snapshots_dir = parent_dir / "snapshots"
+    assert not parent_dir.exists()
+
+    ensure_private_dir(snapshots_dir)
+    assert snapshots_dir.is_dir()
+
+    if os.name == "posix":
+        assert stat.S_IMODE(parent_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(snapshots_dir.stat().st_mode) == 0o700

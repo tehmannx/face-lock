@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import zipfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -132,7 +133,14 @@ def load_encodings(
             raw = archive[NPZ_ARRAY_KEY]
     except BiometricStorageError:
         raise
-    except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
+    except (
+        OSError,
+        ValueError,
+        zipfile.BadZipFile,
+        EOFError,
+        zlib.error,
+        NotImplementedError,
+    ) as exc:
         raise BiometricStorageError(
             f"Refusing to load malformed or tampered biometric file {path}: {exc}"
         ) from exc

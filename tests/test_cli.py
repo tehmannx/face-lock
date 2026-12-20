@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 
 from face_lock import cli
+from face_lock.config import AppConfig
 from face_lock.notifier import NotificationResult
+from face_lock.state_machine import GuardMode
 from face_lock.storage import save_encodings
 
 
@@ -117,3 +119,50 @@ def test_faceguard_shim_delegates_to_face_lock_cli(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(cli, "main", fake_cli_main)
     assert mod.main() == 0
     assert called is True
+
+
+def test_cli_streak_override_applies_to_shoulder_surf_and_banner() -> None:
+    parser = cli.build_parser()
+
+    # Default shoulder_surf without --streak uses shoulder_surf_streak=1.
+    cfg_default = cli.apply_cli_overrides(
+        AppConfig(), parser.parse_args(["--mode", "shoulder_surf"])
+    )
+    assert cfg_default.mode == GuardMode.SHOULDER_SURF
+    assert cfg_default.shoulder_surf_streak == 1
+    assert cfg_default.streak_limit == 2
+    banner_default = cli.format_startup_banner(
+        cfg_default, locker_name="linux", encodings_count=3, telegram_configured=False
+    )
+    assert "Streak to lock   : 1 frames" in banner_default
+
+    # Explicit --streak in shoulder_surf updates shoulder_surf_streak (not streak_limit).
+    cfg_custom = cli.apply_cli_overrides(
+        AppConfig(), parser.parse_args(["--mode", "shoulder_surf", "--streak", "3"])
+    )
+    assert cfg_custom.shoulder_surf_streak == 3
+    assert cfg_custom.streak_limit == 2
+    banner_custom = cli.format_startup_banner(
+        cfg_custom, locker_name="windows", encodings_count=5, telegram_configured=True
+    )
+    assert "Streak to lock   : 3 frames" in banner_custom
+
+    # Explicit --streak in intruder_guard updates streak_limit (not shoulder_surf_streak).
+    cfg_intruder = cli.apply_cli_overrides(
+        AppConfig(), parser.parse_args(["--mode", "intruder_guard", "--streak", "4"])
+    )
+    assert cfg_intruder.streak_limit == 4
+    assert cfg_intruder.shoulder_surf_streak == 1
+    banner_intruder = cli.format_startup_banner(
+        cfg_intruder, locker_name="macos", encodings_count=2, telegram_configured=False
+    )
+    assert "Streak to lock   : 4 frames" in banner_intruder
+
+    # Walk-away banner displays walk_away_seconds.
+    cfg_walk = cli.apply_cli_overrides(
+        AppConfig(), parser.parse_args(["--mode", "walk_away", "--walk-away-seconds", "45"])
+    )
+    banner_walk = cli.format_startup_banner(
+        cfg_walk, locker_name="linux", encodings_count=2, telegram_configured=False
+    )
+    assert "Walk-away timeout: 45.0s" in banner_walk

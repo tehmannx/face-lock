@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import tempfile
@@ -14,6 +15,8 @@ from typing import Any
 
 from face_lock.state_machine import GuardMode, StateMachineConfig
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_DATA_DIR: Path = Path.home() / ".face_lock"
 DEFAULT_CONFIG_PATH: Path = DEFAULT_DATA_DIR / "config.json"
 DEFAULT_ENCODINGS_PATH: Path = DEFAULT_DATA_DIR / "encodings.npz"
@@ -22,6 +25,7 @@ LEGACY_ENCODINGS_PATH: Path = Path.home() / ".faceguard_encodings.pkl"
 
 ENV_TG_TOKEN = "FACEGUARD_TG_TOKEN"
 ENV_TG_CHAT_ID = "FACEGUARD_TG_CHAT_ID"
+DOTENV_ALLOWED_KEYS: frozenset[str] = frozenset({ENV_TG_TOKEN, ENV_TG_CHAT_ID})
 
 
 class ConfigError(ValueError):
@@ -29,11 +33,20 @@ class ConfigError(ValueError):
 
 
 def ensure_private_dir(directory: Path) -> None:
-    """Create ``directory`` if needed, applying ``0o700`` permissions on POSIX when created."""
-    existed = directory.exists()
-    directory.mkdir(parents=True, exist_ok=True)
-    if not existed and os.name == "posix":
-        os.chmod(directory, 0o700)
+    """Create ``directory`` and any missing parents with ``0o700`` POSIX permissions."""
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+    for path in reversed(missing):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(path, 0o700)
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -59,31 +72,47 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def load_dotenv(env_path: Path | None = None) -> Path | None:
-    """Load key=value pairs from ``.env`` into ``os.environ`` without overriding existing vars."""
+def _default_dotenv_candidates() -> list[Path]:
+    """Return ordered default ``.env`` lookup locations (never searching arbitrary CWD)."""
     candidates: list[Path] = []
-    if env_path is not None:
-        candidates.append(env_path)
-    else:
-        candidates.append(Path.cwd() / ".env")
-        repo_env = Path(__file__).resolve().parents[2] / ".env"
-        if repo_env not in candidates:
-            candidates.append(repo_env)
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    candidates.append(repo_env)
+    user_env = DEFAULT_DATA_DIR / ".env"
+    if user_env not in candidates:
+        candidates.append(user_env)
+    return candidates
+
+
+def load_dotenv(env_path: Path | None = None) -> Path | None:
+    """Load allowlisted Telegram keys from ``.env`` into ``os.environ`` without overriding.
+
+    Security: only keys in ``DOTENV_ALLOWED_KEYS`` (``FACEGUARD_TG_TOKEN`` and
+    ``FACEGUARD_TG_CHAT_ID``) are ever loaded. Arbitrary environment variables
+    (e.g. ``LD_PRELOAD``, ``PYTHONPATH``, ``HTTPS_PROXY``) are ignored.
+    Unreadable or non-UTF8 files are skipped cleanly without crashing startup.
+    """
+    candidates = [env_path] if env_path is not None else _default_dotenv_candidates()
 
     target = next((candidate for candidate in candidates if candidate.is_file()), None)
     if target is None:
         return None
 
-    with target.open("r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, val = line.partition("=")
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key:
-                os.environ.setdefault(key, val)
+    try:
+        content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Ignoring unreadable .env file %s: %s", target, exc)
+        return None
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if key not in DOTENV_ALLOWED_KEYS:
+            continue
+        val = val.strip().strip('"').strip("'")
+        os.environ.setdefault(key, val)
     return target
 
 

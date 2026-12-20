@@ -32,6 +32,10 @@ class ScreenLocker(Protocol):
     def lock(self) -> LockResult:
         ...
 
+    def is_screen_locked(self) -> bool | None:
+        """Return True if locked, False if unlocked, or None if state is unknown."""
+        ...
+
 
 def get_screen_locker(platform_name: str | None = None) -> ScreenLocker:
     """Return the screen-lock adapter for ``platform_name`` (defaults to ``sys.platform``)."""
