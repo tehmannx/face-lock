@@ -1,5 +1,7 @@
 # Credentials & local secrets
 .env
+.env.*
+!.env.example
 
 # Runtime biometric data, snapshots & logs
 *.pkl

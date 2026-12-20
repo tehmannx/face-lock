@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check for forbidden tracked files
         shell: bash
@@ -32,9 +34,9 @@ jobs:
             lc="${file,,}"
             if [[ "$lc" =~ (^|/)(claude|agents|plan|report|roadmap\.local)\.md$ ]] \
               || [[ "$lc" =~ (^|/)\.agents/ ]] \
-              || [[ "$lc" =~ (^|/)\.env$ ]] \
-              || [[ "$lc" =~ \.(pkl|npz)$ ]] \
-              || [[ "$lc" =~ (^|/)(\.faceguard_snapshots|snapshots|intruders)/.*\.(jpg|jpeg|png)$ ]]; then
+              || { [[ "$lc" =~ (^|/)\.env(\..+)?$ ]] && [[ ! "$lc" =~ (^|/)\.env\.example$ ]]; } \
+              || [[ "$lc" =~ \.(pkl|npz|log)$ ]] \
+              || [[ "$lc" =~ (^|/)(\.faceguard_snapshots|snapshots|intruders)/ ]]; then
               violations+=("$file")
             fi
           done < <(git ls-files -z)
@@ -44,7 +46,7 @@ jobs:
             printf '  - %s\n' "${violations[@]}"
             exit 1
           fi
-          echo "OK: no forbidden scratchpad, secret, biometric, or snapshot files tracked."
+          echo "OK: no forbidden scratchpad, secret, biometric, log, or snapshot files tracked."
 
       - name: Verify LICENSE exists and is non-empty
         shell: bash
@@ -62,6 +64,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

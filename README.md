@@ -71,7 +71,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
 2. Each frame is downscaled (`0.5×`) for local HOG face detection, and detected faces are compared against your enrolled encodings using `--tolerance` (`0.55` default).
 3. If an **unknown** face is seen while you are **not** present (and outside your `--owner-grace` window) for `--streak` consecutive frames (`2` default), FaceGuard re-checks the candidate frame at **full resolution** to avoid false locks from partial detections.
 4. If the face is still unrecognized at full resolution, FaceGuard saves a raw JPEG snapshot to `~/.faceguard_snapshots/intruder_YYYYMMDD_HHMMSS.jpg`, **locks the screen**, and then sends the optional Telegram alert.
-5. After locking, monitoring pauses until the screen is unlocked (detected by probing camera access) and cleanly restarts with the same options. A 15-second cooldown (`LOCK_COOLDOWN`) also guards against rapid re-locking within a session.
+5. After locking, `needs_recovery` triggers `_wait_for_unlock()` (waiting until the screen is unlocked and the camera is readable again) followed by `os.execv(...)`, which restarts the process with the same options and fresh in-memory session state (so `LOCK_COOLDOWN` does not persist across post-lock restarts).
 6. If you are present alongside a guest, locking is suppressed — even if detection momentarily misses your face, locking stays suppressed for `--owner-grace` seconds (`5.0`s default) after your last sighting.
 7. **No-face frames do not lock:** If no face is visible (for example, walking away or covering the camera), the unknown-face streak resets to `0` and the screen is not locked.
 
