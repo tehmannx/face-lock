@@ -84,7 +84,7 @@ class TestWindowsScreenLocker:
 
         fake_ctypes = SimpleNamespace(
             WinDLL=fake_win_dll,
-            c_bool=object(),
+            c_int=object(),
             c_uint32=object(),
             c_void_p=object(),
             get_last_error=lambda: 5,
@@ -96,6 +96,17 @@ class TestWindowsScreenLocker:
         assert lock_res.success is False
         assert "last_error=5" in lock_res.error
         assert win_dll_calls == [(("user32",), {"use_last_error": True})]
+
+        # Verify Win32 BOOL maps to 32-bit c_int and HDESK maps to c_void_p.
+        assert mock_user32.LockWorkStation.restype is fake_ctypes.c_int
+        assert mock_user32.OpenInputDesktop.argtypes == [
+            fake_ctypes.c_uint32,
+            fake_ctypes.c_int,
+            fake_ctypes.c_uint32,
+        ]
+        assert mock_user32.OpenInputDesktop.restype is fake_ctypes.c_void_p
+        assert mock_user32.CloseDesktop.argtypes == [fake_ctypes.c_void_p]
+        assert mock_user32.CloseDesktop.restype is fake_ctypes.c_int
 
         # OpenInputDesktop returns 0 -> locked (True), CloseDesktop NOT called.
         assert locker.is_screen_locked() is True
@@ -181,29 +192,19 @@ class TestLinuxScreenLocker:
             ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"],
         ]
 
-    def test_is_screen_locked_falls_back_to_xdg_and_gnome(
+    def test_is_screen_locked_falls_back_to_gnome_and_dbus_never_xdg(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("XDG_SESSION_ID", raising=False)
 
-        # Fallback to xdg-screensaver status.
-        def fake_xdg(cmd, **kwargs):
+        # Fallback to gnome-screensaver-command -q (never calling xdg-screensaver status).
+        def fake_gnome(cmd, **kwargs):
             assert kwargs["shell"] is False
+            assert kwargs["timeout"] == 5.0
+            assert cmd[0] != "xdg-screensaver"
             if cmd[0] == "loginctl":
                 assert cmd[2] == "auto"
                 raise FileNotFoundError("loginctl")
-            if cmd == ["xdg-screensaver", "status"]:
-                return subprocess.CompletedProcess(cmd, 0, b"Screensaver is enabled\n", b"")
-            raise AssertionError(f"Unexpected cmd: {cmd}")
-
-        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_xdg)
-        assert LinuxScreenLocker().is_screen_locked() is True
-
-        # Fallback to gnome-screensaver-command -q.
-        def fake_gnome(cmd, **kwargs):
-            assert kwargs["shell"] is False
-            if cmd[0] in {"loginctl", "xdg-screensaver"}:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"unsupported")
             if cmd == ["gnome-screensaver-command", "-q"]:
                 return subprocess.CompletedProcess(cmd, 0, b"The screensaver is inactive\n", b"")
             raise AssertionError(f"Unexpected cmd: {cmd}")
@@ -211,12 +212,44 @@ class TestLinuxScreenLocker:
         monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_gnome)
         assert LinuxScreenLocker().is_screen_locked() is False
 
-        # All fail -> returns None.
-        monkeypatch.setattr(
-            "face_lock.lockers.linux.subprocess.run",
-            lambda cmd, **kw: (_ for _ in ()).throw(FileNotFoundError(cmd[0])),
-        )
+        # Fallback to D-Bus org.freedesktop.ScreenSaver.GetActive.
+        def fake_dbus_freedesktop(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            assert cmd[0] != "xdg-screensaver"
+            if cmd[0] in {"loginctl", "gnome-screensaver-command"}:
+                raise FileNotFoundError(cmd[0])
+            if cmd[0] == "dbus-send" and "--dest=org.freedesktop.ScreenSaver" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"   boolean true\n", b"")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_dbus_freedesktop)
+        assert LinuxScreenLocker().is_screen_locked() is True
+
+        # Fallback to D-Bus org.gnome.ScreenSaver.GetActive when freedesktop fails.
+        def fake_dbus_gnome(cmd, **kwargs):
+            assert kwargs["shell"] is False
+            assert cmd[0] != "xdg-screensaver"
+            if cmd[0] in {"loginctl", "gnome-screensaver-command"}:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"unsupported")
+            if cmd[0] == "dbus-send" and "--dest=org.freedesktop.ScreenSaver" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"service unknown")
+            if cmd[0] == "dbus-send" and "--dest=org.gnome.ScreenSaver" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"   boolean false\n", b"")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_dbus_gnome)
+        assert LinuxScreenLocker().is_screen_locked() is False
+
+        # All authoritative probes fail -> returns None (and never invokes xdg-screensaver).
+        seen_bins: list[str] = []
+
+        def fake_all_fail(cmd, **kwargs):
+            seen_bins.append(cmd[0])
+            raise FileNotFoundError(cmd[0])
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_all_fail)
         assert LinuxScreenLocker().is_screen_locked() is None
+        assert "xdg-screensaver" not in seen_bins
 
 
 class TestMacOSScreenLocker:

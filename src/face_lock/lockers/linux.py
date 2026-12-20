@@ -76,7 +76,7 @@ class LinuxScreenLocker:
         return (result.stdout or b"").decode("utf-8", errors="replace").strip().lower()
 
     def is_screen_locked(self) -> bool | None:
-        """Query Linux desktop lock state via loginctl, xdg-screensaver, or gnome-screensaver."""
+        """Query Linux desktop lock state via loginctl, gnome-screensaver, or D-Bus."""
         session_id = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
         hint = self._run_probe(
             ["loginctl", "show-session", session_id, "-p", "LockedHint", "--value"]
@@ -86,18 +86,40 @@ class LinuxScreenLocker:
         if hint == "no":
             return False
 
-        xdg_status = self._run_probe(["xdg-screensaver", "status"])
-        if xdg_status is not None:
-            if "enabled" in xdg_status:
-                return True
-            if "disabled" in xdg_status:
-                return False
-
         gnome_status = self._run_probe(["gnome-screensaver-command", "-q"])
         if gnome_status is not None:
             if "is inactive" in gnome_status:
                 return False
             if "is active" in gnome_status:
                 return True
+
+        dbus_probes = (
+            (
+                "org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver.GetActive",
+            ),
+            (
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver.GetActive",
+            ),
+        )
+        for dest, obj_path, method in dbus_probes:
+            reply = self._run_probe(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply=literal",
+                    f"--dest={dest}",
+                    obj_path,
+                    method,
+                ]
+            )
+            if reply is not None:
+                if "boolean true" in reply:
+                    return True
+                if "boolean false" in reply:
+                    return False
 
         return None

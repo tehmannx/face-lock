@@ -592,21 +592,36 @@ class MonitorEngine:
 
         if action.requires_full_res_check:
             require_no_owner = action.reason != "shoulder_surf"
-            if hasattr(self._recognizer, "confirm_full_res"):
-                still_unknown, owner_recognized = self._recognizer.confirm_full_res(
-                    clean_frame,
-                    known_encodings,
-                    tolerance,
-                    require_no_owner=require_no_owner,
+            try:
+                if hasattr(self._recognizer, "confirm_full_res"):
+                    still_unknown, owner_recognized = self._recognizer.confirm_full_res(
+                        clean_frame,
+                        known_encodings,
+                        tolerance,
+                        require_no_owner=require_no_owner,
+                    )
+                else:
+                    still_unknown = self._recognizer.still_unknown_at_full_res(
+                        clean_frame,
+                        known_encodings,
+                        tolerance,
+                        require_no_owner=require_no_owner,
+                    )
+                    owner_recognized = (not still_unknown) and require_no_owner
+            except Exception as exc:
+                err = f"Full-res confirmation error: {type(exc).__name__}: {exc}"
+                with self._lock:
+                    self._last_error = err
+                    self._sm.cancel_pending_lock(self._clock(), owner_recognized=False)
+                    self._sm.record_camera_error(self._clock(), err)
+                self._emit(
+                    "recognition_error",
+                    f"Full-res confirmation failed ({action.reason}): {err}",
+                    reason=action.reason,
+                    error=err,
                 )
-            else:
-                still_unknown = self._recognizer.still_unknown_at_full_res(
-                    clean_frame,
-                    known_encodings,
-                    tolerance,
-                    require_no_owner=require_no_owner,
-                )
-                owner_recognized = (not still_unknown) and require_no_owner
+                return False
+
             if not still_unknown:
                 with self._lock:
                     self._sm.cancel_pending_lock(

@@ -38,11 +38,11 @@ class WindowsScreenLocker:
 
         user32 = win_dll_cls("user32", use_last_error=True)
         user32.LockWorkStation.argtypes = []
-        user32.LockWorkStation.restype = ctypes.c_bool
-        user32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        user32.LockWorkStation.restype = ctypes.c_int
+        user32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         user32.OpenInputDesktop.restype = ctypes.c_void_p
         user32.CloseDesktop.argtypes = [ctypes.c_void_p]
-        user32.CloseDesktop.restype = ctypes.c_bool
+        user32.CloseDesktop.restype = ctypes.c_int
         self._cached_user32 = user32
         return user32
 

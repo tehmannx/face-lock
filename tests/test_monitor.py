@@ -566,3 +566,69 @@ def test_stop_timeout_prevents_concurrent_double_start(tmp_path: Path) -> None:
         assert engine.get_status().running is True
     finally:
         engine.stop(timeout=3.0)
+
+
+def test_full_res_confirmation_exception_does_not_crash_monitor_loop(tmp_path: Path) -> None:
+    recog_errors: list[MonitorEvent] = []
+    lock_succeeded = threading.Event()
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _FlakyFullResRecognizer:
+        def __init__(self) -> None:
+            self.confirm_calls = 0
+
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return unknown_analysis
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            self.confirm_calls += 1
+            if self.confirm_calls == 1:
+                raise RuntimeError("transient full-res dlib failure")
+            return True, False
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_succeeded.set()
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    def on_event(ev: MonitorEvent) -> None:
+        if ev.kind == "recognition_error":
+            recog_errors.append(ev)
+
+    recognizer = _FlakyFullResRecognizer()
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01, lock_cooldown=60.0),
+        recognizer=recognizer,  # type: ignore[arg-type]
+        locker=_SpyLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(0.2),
+        on_event=on_event,
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        # First confirmation raises -> caught without killing loop; next frame confirms & locks.
+        assert lock_succeeded.wait(timeout=3.0)
+        assert len(recog_errors) == 1
+        assert "transient full-res dlib failure" in recog_errors[0].message
+        assert recognizer.confirm_calls >= 2
+        assert engine.get_status().running is True
+    finally:
+        engine.stop()

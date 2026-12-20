@@ -268,7 +268,7 @@ def load_config(
     if path.exists():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ConfigError(f"Failed to read config file {path}: {exc}") from exc
         config = AppConfig.from_dict(raw)
     else:

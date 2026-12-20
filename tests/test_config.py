@@ -92,6 +92,11 @@ def test_invalid_config_raises_config_error(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         load_config(bad_json, env={})
 
+    non_utf8 = tmp_path / "non_utf8.json"
+    non_utf8.write_bytes(b"\xff\xfe\x80\x81invalid_utf8")
+    with pytest.raises(ConfigError):
+        load_config(non_utf8, env={})
+
     with pytest.raises(ConfigError):
         AppConfig(mode="nonexistent")  # type: ignore[arg-type]
     with pytest.raises(ConfigError):
