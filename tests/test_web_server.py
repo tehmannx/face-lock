@@ -233,6 +233,7 @@ def test_index_security_headers_cookie_and_csrf_meta(web_env: dict[str, Any]) ->
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["x-frame-options"] == "DENY"
     assert headers["referrer-policy"] == "no-referrer"
+    assert headers["cross-origin-resource-policy"] == "same-origin"
     csp = headers["content-security-policy"]
     assert "default-src 'self'" in csp
     assert "script-src 'self'" in csp
@@ -524,20 +525,26 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     assert json.loads(body)["status"] == "multiple_faces"
     assert json.loads(body)["accepted"] is False
 
-    # Capture all 3 angles cleanly.
+    # Capture 2 samples for each of the 3 poses (6 encodings total).
     recognizer.face_mode = "single"
+    last_payload: dict[str, Any] = {}
     for angle in ("front", "left", "right"):
-        st, _, body = _raw_request(
-            port,
-            "POST",
-            "/api/enrollment/capture",
-            headers=_auth_headers(web_env),
-            body=json.dumps({"angle": angle}).encode(),
-        )
-        assert st == 200
-        payload = json.loads(body)
-        assert payload["status"] == "ok"
-        assert payload["accepted"] is True
+        for sample_idx in (1, 2):
+            st, _, body = _raw_request(
+                port,
+                "POST",
+                "/api/enrollment/capture",
+                headers=_auth_headers(web_env),
+                body=json.dumps({"angle": angle}).encode(),
+            )
+            assert st == 200
+            last_payload = json.loads(body)
+            assert last_payload["status"] == "ok"
+            assert last_payload["accepted"] is True
+            assert last_payload["pose_samples"] == sample_idx
+
+    assert last_payload["all_captured"] is True
+    assert last_payload["total_captured"] == 6
 
     # Complete enrollment -> atomic .npz save + immediate hot-reload.
     st, _, body = _raw_request(
@@ -546,9 +553,9 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     assert st == 200
     completed = json.loads(body)
     assert completed["saved"] is True
-    assert completed["encodings_count"] == 3
+    assert completed["encodings_count"] == 6
     assert enc_path.is_file()
-    assert load_encodings(enc_path, legacy_path=None).shape == (3, 128)
+    assert load_encodings(enc_path, legacy_path=None).shape == (6, 128)
 
     # Arm immediately without restarting!
     st, _, body = _raw_request(
@@ -617,8 +624,8 @@ def test_enrollment_preview_does_not_hold_op_lock_during_detection(
     t.start()
     try:
         assert entered_detect.wait(timeout=3.0)
-        # Frame was downscaled by DETECT_SCALE (64x64 -> 32x32) for snappy live preview.
-        assert seen_shapes and seen_shapes[0][:2] == (32, 32)
+        # Small frames (<= 640px wide) keep 1.0x resolution so slight side turns stay sharp.
+        assert seen_shapes and seen_shapes[0][:2] == (64, 64)
 
         # /api/status and /api/enrollment/cancel MUST complete immediately while
         # slow_detect is blocked, proving _op_lock is NOT held during detection.

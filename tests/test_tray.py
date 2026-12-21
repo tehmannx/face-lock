@@ -162,3 +162,76 @@ def test_tray_menu_callbacks_control_controller_and_quit(tmp_path: Path) -> None
         assert quit_called is True
     finally:
         controller.shutdown()
+
+
+def test_tray_menu_item_callable_signatures_match_pystray_contract(tmp_path: Path) -> None:
+    """Every MenuItem callback must strictly match pystray's signature validator."""
+    import inspect
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FakeCamera(),
+        annotate_preview=False,
+    )
+    try:
+        tray = FaceLockTray(controller, "http://127.0.0.1:8765", pystray_module=_FakePystray)
+        menu = tray.build_menu()
+
+        def _check_menu(fake_menu: _FakeMenu) -> None:
+            for item in fake_menu.items:
+                if item == _FakeMenu.SEPARATOR:
+                    continue
+                if callable(item.text):
+                    assert len(inspect.signature(item.text).parameters) == 1
+                if isinstance(item.action, _FakeMenu):
+                    _check_menu(item.action)
+                elif callable(item.action):
+                    assert len(inspect.signature(item.action).parameters) in (0, 1, 2)
+                for kw in ("checked", "enabled", "visible"):
+                    cb = item.kwargs.get(kw)
+                    if callable(cb):
+                        assert len(inspect.signature(cb).parameters) == 1
+
+        _check_menu(menu)
+    finally:
+        controller.shutdown()
+
+
+def test_tray_build_menu_validates_with_real_pystray(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate FaceLockTray.build_menu() against real pystray.MenuItem signature checks.
+
+    Sets ``PYSTRAY_BACKEND=dummy`` so pystray's real ``Menu`` / ``MenuItem`` validation
+    runs cleanly on headless Linux CI (no ``$DISPLAY``) as well as Windows and macOS.
+    """
+    monkeypatch.setenv("PYSTRAY_BACKEND", "dummy")
+    pystray = pytest.importorskip("pystray")
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FakeCamera(),
+        annotate_preview=False,
+    )
+    try:
+        tray = FaceLockTray(controller, "http://127.0.0.1:8765", pystray_module=pystray)
+        menu = tray.build_menu()
+        assert isinstance(menu, pystray.Menu)
+        # Evaluate dynamic labels and radio checked callbacks via real MenuItem descriptors.
+        items = list(menu.items)
+        assert items[0].text == "FaceLock — Disarmed"
+        mode_submenu = next(i.submenu for i in items if i.text == "Mode")
+        mode_items = list(mode_submenu.items)
+        assert len(mode_items) == 3
+        assert mode_items[0].checked is True
+        assert mode_items[1].checked is False
+    finally:
+        controller.shutdown()

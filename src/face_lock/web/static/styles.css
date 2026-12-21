@@ -739,6 +739,57 @@ code {
   color: #fca5a5;
 }
 
+.enroll-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.enroll-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.enroll-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.enroll-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: var(--emerald);
+  transition: width 0.25s ease;
+}
+
+.enroll-done-box {
+  padding: 16px;
+  border-radius: 9px;
+  background: var(--emerald-bg);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  text-align: center;
+}
+
+.enroll-done-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #6ee7b7;
+}
+
+.enroll-done-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
 .enroll-body {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
@@ -748,12 +799,18 @@ code {
 .enroll-preview-wrap {
   aspect-ratio: 4 / 3;
   background: #070a10;
-  border: 1px solid var(--border);
+  border: 2px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.enroll-preview-wrap.capture-flash {
+  border-color: var(--emerald);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.35);
 }
 
 .enroll-steps {
@@ -771,6 +828,12 @@ code {
   border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--border);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.enroll-step.active {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.12);
 }
 
 .enroll-step.captured {
@@ -795,6 +858,13 @@ code {
   justify-content: center;
   font-size: 12px;
   font-weight: 700;
+  flex-shrink: 0;
+}
+
+.enroll-step.active .step-num {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
 }
 
 .enroll-step.captured .step-num {
@@ -809,10 +879,21 @@ code {
   font-weight: 600;
 }
 
-.enroll-step-state {
+.enroll-step-hint {
   margin: 0;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.enroll-step-state {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #93c5fd;
+  font-weight: 500;
+}
+
+.enroll-step.captured .enroll-step-state {
+  color: #6ee7b7;
 }
 
 .modal-footer {

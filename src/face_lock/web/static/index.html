@@ -225,13 +225,13 @@
     </main>
   </div>
 
-  <!-- Guided 3-Angle Face Enrollment Modal -->
+  <!-- Guided Hands-Free 3-Pose Face Enrollment Modal -->
   <div id="enroll-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="enroll-modal-title">
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h2 id="enroll-modal-title" class="card-title">Guided 3-Angle Face Enrollment</h2>
-          <p class="card-subtitle">Only 1 face is allowed in frame — bystanders are automatically blocked.</p>
+          <h2 id="enroll-modal-title" class="card-title">Hands-Free Face Enrollment</h2>
+          <p class="card-subtitle">Mirrored live preview · Only 1 face allowed (bystanders blocked automatically).</p>
         </div>
         <button id="close-enroll-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
       </div>
@@ -240,9 +240,24 @@
         Starting camera…
       </div>
 
-      <div class="enroll-body">
-        <div class="enroll-preview-wrap">
-          <img id="enroll-preview-img" class="preview-img hidden" alt="Enrollment live preview">
+      <div class="enroll-progress-wrap">
+        <div class="enroll-progress-head">
+          <span id="enroll-progress-title">Enrollment Progress</span>
+          <span id="enroll-progress-label" class="tabular">0 / 6 samples</span>
+        </div>
+        <div class="enroll-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="6" aria-valuenow="0" id="enroll-progress-track">
+          <div id="enroll-progress-fill" class="enroll-progress-fill"></div>
+        </div>
+      </div>
+
+      <div id="enroll-done-box" class="enroll-done-box hidden" role="status">
+        <p class="enroll-done-title">Face Profile Enrolled ✓</p>
+        <p id="enroll-done-sub" class="enroll-done-sub">Saved 6 face encodings and hot-reloaded — ready to arm immediately.</p>
+      </div>
+
+      <div class="enroll-body" id="enroll-body">
+        <div class="enroll-preview-wrap" id="enroll-preview-wrap">
+          <img id="enroll-preview-img" class="preview-img hidden" alt="Enrollment mirrored live preview">
           <div id="enroll-preview-placeholder" class="preview-placeholder">
             <p>Connecting to camera…</p>
           </div>
@@ -254,10 +269,10 @@
               <span class="step-num">1</span>
               <div>
                 <p class="enroll-step-title">Look Straight Ahead</p>
-                <p class="enroll-step-state" id="angle-state-front">Not captured</p>
+                <p class="enroll-step-hint">Center your face in the frame</p>
+                <p class="enroll-step-state tabular" id="angle-state-front">0 / 2 captured</p>
               </div>
             </div>
-            <button class="btn btn-secondary btn-sm capture-angle-btn" type="button" data-angle="front">Capture</button>
           </div>
 
           <div class="enroll-step" data-angle="left">
@@ -265,10 +280,10 @@
               <span class="step-num">2</span>
               <div>
                 <p class="enroll-step-title">Turn Slightly Left</p>
-                <p class="enroll-step-state" id="angle-state-left">Not captured</p>
+                <p class="enroll-step-hint">~15°, keep both eyes visible</p>
+                <p class="enroll-step-state tabular" id="angle-state-left">0 / 2 captured</p>
               </div>
             </div>
-            <button class="btn btn-secondary btn-sm capture-angle-btn" type="button" data-angle="left">Capture</button>
           </div>
 
           <div class="enroll-step" data-angle="right">
@@ -276,10 +291,10 @@
               <span class="step-num">3</span>
               <div>
                 <p class="enroll-step-title">Turn Slightly Right</p>
-                <p class="enroll-step-state" id="angle-state-right">Not captured</p>
+                <p class="enroll-step-hint">~15°, keep both eyes visible</p>
+                <p class="enroll-step-state tabular" id="angle-state-right">0 / 2 captured</p>
               </div>
             </div>
-            <button class="btn btn-secondary btn-sm capture-angle-btn" type="button" data-angle="right">Capture</button>
           </div>
         </div>
       </div>
@@ -288,7 +303,9 @@
         <button id="reset-face-btn" class="btn btn-danger btn-sm" type="button">Reset Face Data</button>
         <div class="modal-footer-right">
           <button id="cancel-enroll-btn" class="btn btn-ghost" type="button">Cancel</button>
-          <button id="save-enroll-btn" class="btn btn-primary" type="button" disabled>Save Face Profile</button>
+          <button id="start-autocapture-btn" class="btn btn-primary" type="button">Start Auto-Capture</button>
+          <button id="reenroll-btn" class="btn btn-secondary hidden" type="button">Re-enroll</button>
+          <button id="done-enroll-btn" class="btn btn-primary hidden" type="button">Done</button>
         </div>
       </div>
     </div>

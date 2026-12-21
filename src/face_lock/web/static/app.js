@@ -10,11 +10,38 @@
     walk_away: "Walk-Away Auto-Lock",
   };
 
+  const ENROLL_POSES = [
+    {
+      angle: "front",
+      stepNum: 1,
+      prompt: "Step 1/3: Look straight ahead — capturing automatically…",
+      settlePrompt: "Look straight ahead…",
+    },
+    {
+      angle: "left",
+      stepNum: 2,
+      prompt: "Step 2/3: Turn slightly left (~15°, keep both eyes visible)…",
+      settlePrompt: "Great! Now turn slightly left (~15°, keep both eyes visible)…",
+    },
+    {
+      angle: "right",
+      stepNum: 3,
+      prompt: "Step 3/3: Turn slightly right (~15°, keep both eyes visible)…",
+      settlePrompt: "Almost done! Turn slightly right (~15°, keep both eyes visible)…",
+    },
+  ];
+  const SAMPLES_PER_POSE = 2;
+  const TOTAL_REQUIRED = ENROLL_POSES.length * SAMPLES_PER_POSE;
+
   let currentStatus = null;
   let previewVisible = true;
   let previewObjectUrl = null;
   let enrollModalOpen = false;
-  let capturedAngles = new Set();
+  let enrollComplete = false;
+  let autoCaptureRunning = false;
+  let autoCaptureAbort = false;
+  let activePose = null;
+  let poseCounts = { front: 0, left: 0, right: 0 };
   let toastTimer = null;
   let statusInFlight = false;
   let previewInFlight = false;
@@ -64,12 +91,20 @@
   const enrollModal = document.getElementById("enroll-modal");
   const closeEnrollBtn = document.getElementById("close-enroll-btn");
   const cancelEnrollBtn = document.getElementById("cancel-enroll-btn");
-  const saveEnrollBtn = document.getElementById("save-enroll-btn");
+  const startAutoCaptureBtn = document.getElementById("start-autocapture-btn");
+  const reenrollBtn = document.getElementById("reenroll-btn");
+  const doneEnrollBtn = document.getElementById("done-enroll-btn");
   const resetFaceBtn = document.getElementById("reset-face-btn");
   const enrollFaceBanner = document.getElementById("enroll-face-banner");
+  const enrollPreviewWrap = document.getElementById("enroll-preview-wrap");
   const enrollPreviewImg = document.getElementById("enroll-preview-img");
   const enrollPreviewPlaceholder = document.getElementById("enroll-preview-placeholder");
-  const captureAngleBtns = document.querySelectorAll(".capture-angle-btn");
+  const enrollBody = document.getElementById("enroll-body");
+  const enrollDoneBox = document.getElementById("enroll-done-box");
+  const enrollDoneSub = document.getElementById("enroll-done-sub");
+  const enrollProgressLabel = document.getElementById("enroll-progress-label");
+  const enrollProgressTrack = document.getElementById("enroll-progress-track");
+  const enrollProgressFill = document.getElementById("enroll-progress-fill");
 
   function showToast(message, isError) {
     toastEl.textContent = message;
@@ -179,20 +214,20 @@
       tgStatusPill.className = "pill pill-muted";
     }
 
-    // Update enrollment face banner if enrolling
-    if (enrollModalOpen && st.enrollment && st.enrollment.active) {
+    // Update enrollment face banner while idle (before Start Auto-Capture is running)
+    if (enrollModalOpen && !autoCaptureRunning && !enrollComplete && st.enrollment && st.enrollment.active) {
       const count = st.enrollment.live_face_count;
       if (count === 1) {
-        enrollFaceBanner.textContent = "1 face detected — ready to capture";
+        enrollFaceBanner.textContent = "1 face detected — click Start Auto-Capture when ready";
         enrollFaceBanner.className = "face-banner banner-ok";
       } else if (count === 0) {
         enrollFaceBanner.textContent = "No face detected — center your face in front of the camera";
         enrollFaceBanner.className = "face-banner banner-warn";
       } else if (typeof count === "number" && count > 1) {
-        enrollFaceBanner.textContent = "Multiple faces detected (" + count + ") — bystanders blocked";
+        enrollFaceBanner.textContent = "Multiple faces detected (" + count + ") — ask bystanders to step aside";
         enrollFaceBanner.className = "face-banner banner-err";
       } else {
-        enrollFaceBanner.textContent = "Camera ready — look straight ahead for Step 1";
+        enrollFaceBanner.textContent = "Camera ready — position your face in the frame";
         enrollFaceBanner.className = "face-banner banner-neutral";
       }
     }
@@ -356,28 +391,61 @@
     }
   }
 
+  function sleepMs(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  function flashPreviewCapture() {
+    enrollPreviewWrap.classList.add("capture-flash");
+    setTimeout(function () {
+      enrollPreviewWrap.classList.remove("capture-flash");
+    }, 240);
+  }
+
   function updateEnrollmentUI() {
-    ["front", "left", "right"].forEach(function (angle) {
-      const stepEl = document.querySelector('.enroll-step[data-angle="' + angle + '"]');
-      const stateEl = document.getElementById("angle-state-" + angle);
-      const btn = document.querySelector('.capture-angle-btn[data-angle="' + angle + '"]');
-      const done = capturedAngles.has(angle);
+    let total = 0;
+    ENROLL_POSES.forEach(function (pose) {
+      const count = poseCounts[pose.angle] || 0;
+      total += count;
+      const stepEl = document.querySelector('.enroll-step[data-angle="' + pose.angle + '"]');
+      const stateEl = document.getElementById("angle-state-" + pose.angle);
+      const done = count >= SAMPLES_PER_POSE;
+      const isCurrent = activePose === pose.angle && !done;
       if (stepEl) {
         stepEl.classList.toggle("captured", done);
+        stepEl.classList.toggle("active", isCurrent);
       }
       if (stateEl) {
-        stateEl.textContent = done ? "Captured ✓" : "Not captured";
-      }
-      if (btn) {
-        btn.textContent = done ? "Retake" : "Capture";
+        stateEl.textContent = done
+          ? "Captured ✓ (" + count + " / " + SAMPLES_PER_POSE + ")"
+          : count + " / " + SAMPLES_PER_POSE + " captured";
       }
     });
-    saveEnrollBtn.disabled = capturedAngles.size === 0;
+    const pct = Math.min(100, Math.round((total / TOTAL_REQUIRED) * 100));
+    enrollProgressLabel.textContent = total + " / " + TOTAL_REQUIRED + " samples";
+    enrollProgressTrack.setAttribute("aria-valuenow", String(total));
+    enrollProgressFill.style.width = pct + "%";
   }
 
   async function openEnrollmentModal() {
-    capturedAngles = new Set();
+    autoCaptureAbort = false;
+    autoCaptureRunning = false;
+    enrollComplete = false;
+    activePose = null;
+    poseCounts = { front: 0, left: 0, right: 0 };
     updateEnrollmentUI();
+
+    enrollDoneBox.classList.add("hidden");
+    enrollBody.classList.remove("hidden");
+    startAutoCaptureBtn.classList.remove("hidden");
+    startAutoCaptureBtn.disabled = false;
+    startAutoCaptureBtn.textContent = "Start Auto-Capture";
+    cancelEnrollBtn.classList.remove("hidden");
+    reenrollBtn.classList.add("hidden");
+    doneEnrollBtn.classList.add("hidden");
+
     enrollFaceBanner.textContent = "Starting camera…";
     enrollFaceBanner.className = "face-banner banner-neutral";
     enrollPreviewImg.classList.add("hidden");
@@ -396,9 +464,12 @@
   }
 
   async function closeEnrollmentModal(sendCancel) {
+    autoCaptureAbort = true;
+    autoCaptureRunning = false;
+    activePose = null;
     enrollModalOpen = false;
     enrollModal.classList.add("hidden");
-    if (sendCancel) {
+    if (sendCancel && !enrollComplete) {
       try {
         await apiRequest("POST", "/api/enrollment/cancel", {});
       } catch (_err) {
@@ -406,6 +477,114 @@
       }
     }
     await pollStatus();
+  }
+
+  async function runAutoCapture() {
+    if (autoCaptureRunning || enrollComplete) {
+      return;
+    }
+    autoCaptureRunning = true;
+    autoCaptureAbort = false;
+    startAutoCaptureBtn.disabled = true;
+    startAutoCaptureBtn.textContent = "Capturing…";
+
+    try {
+      for (let i = 0; i < ENROLL_POSES.length; i += 1) {
+        if (autoCaptureAbort || !enrollModalOpen) {
+          return;
+        }
+        const pose = ENROLL_POSES[i];
+        activePose = pose.angle;
+        updateEnrollmentUI();
+
+        if (i > 0) {
+          enrollFaceBanner.textContent = pose.settlePrompt;
+          enrollFaceBanner.className = "face-banner banner-neutral";
+          await sleepMs(1200);
+          if (autoCaptureAbort || !enrollModalOpen) {
+            return;
+          }
+        }
+
+        while ((poseCounts[pose.angle] || 0) < SAMPLES_PER_POSE) {
+          if (autoCaptureAbort || !enrollModalOpen) {
+            return;
+          }
+          enrollFaceBanner.textContent = pose.prompt;
+          enrollFaceBanner.className = "face-banner banner-ok";
+
+          let res;
+          try {
+            res = await apiRequest("POST", "/api/enrollment/capture", { angle: pose.angle });
+          } catch (err) {
+            showToast(err.message, true);
+            await sleepMs(900);
+            continue;
+          }
+
+          if (autoCaptureAbort || !enrollModalOpen) {
+            return;
+          }
+
+          if (res.accepted) {
+            poseCounts[pose.angle] = res.pose_samples || (poseCounts[pose.angle] || 0) + 1;
+            flashPreviewCapture();
+            updateEnrollmentUI();
+            if (poseCounts[pose.angle] < SAMPLES_PER_POSE) {
+              await sleepMs(800);
+            }
+          } else if (res.status === "multiple_faces") {
+            enrollFaceBanner.textContent =
+              "Multiple faces detected — ask bystanders to step aside";
+            enrollFaceBanner.className = "face-banner banner-err";
+            await sleepMs(800);
+          } else if (res.status === "no_face") {
+            enrollFaceBanner.textContent =
+              "Face lost — turn back slightly so both eyes are visible";
+            enrollFaceBanner.className = "face-banner banner-warn";
+            await sleepMs(650);
+          } else {
+            enrollFaceBanner.textContent = res.message || "Hold still — retrying capture…";
+            enrollFaceBanner.className = "face-banner banner-warn";
+            await sleepMs(750);
+          }
+        }
+      }
+
+      if (autoCaptureAbort || !enrollModalOpen) {
+        return;
+      }
+
+      activePose = null;
+      updateEnrollmentUI();
+      enrollFaceBanner.textContent = "Saving face profile…";
+      enrollFaceBanner.className = "face-banner banner-neutral";
+
+      const completed = await apiRequest("POST", "/api/enrollment/complete", {});
+      enrollComplete = true;
+      enrollFaceBanner.textContent = "Face Profile Enrolled ✓";
+      enrollFaceBanner.className = "face-banner banner-ok";
+      enrollDoneSub.textContent =
+        "Saved " +
+        (completed.encodings_count || TOTAL_REQUIRED) +
+        " face encodings and hot-reloaded — ready to arm immediately.";
+      enrollBody.classList.add("hidden");
+      enrollDoneBox.classList.remove("hidden");
+      startAutoCaptureBtn.classList.add("hidden");
+      cancelEnrollBtn.classList.add("hidden");
+      reenrollBtn.classList.remove("hidden");
+      doneEnrollBtn.classList.remove("hidden");
+      await pollStatus();
+      showToast("Face Profile Enrolled ✓ — ready to arm!", false);
+    } catch (err) {
+      if (!autoCaptureAbort) {
+        showToast("Enrollment error: " + err.message, true);
+        startAutoCaptureBtn.disabled = false;
+        startAutoCaptureBtn.textContent = "Resume Auto-Capture";
+      }
+    } finally {
+      autoCaptureRunning = false;
+    }
   }
 
   // Event listeners
@@ -424,6 +603,10 @@
     } catch (err) {
       showToast(err.message, true);
       await pollStatus();
+    } finally {
+      if (!currentStatus || !currentStatus.enrolling) {
+        armToggleBtn.disabled = false;
+      }
     }
   });
 
@@ -442,42 +625,11 @@
   cancelEnrollBtn.addEventListener("click", function () {
     closeEnrollmentModal(true);
   });
-
-  captureAngleBtns.forEach(function (btn) {
-    btn.addEventListener("click", async function () {
-      const angle = btn.getAttribute("data-angle");
-      btn.disabled = true;
-      try {
-        const res = await apiRequest("POST", "/api/enrollment/capture", { angle: angle });
-        if (res.accepted) {
-          capturedAngles = new Set(res.captured_angles || []);
-          updateEnrollmentUI();
-          enrollFaceBanner.textContent = "Captured '" + angle + "' angle (" + capturedAngles.size + "/3).";
-          enrollFaceBanner.className = "face-banner banner-ok";
-        } else {
-          enrollFaceBanner.textContent = res.message || "Capture rejected — retry.";
-          enrollFaceBanner.className =
-            res.status === "multiple_faces" ? "face-banner banner-err" : "face-banner banner-warn";
-        }
-      } catch (err) {
-        showToast(err.message, true);
-      } finally {
-        btn.disabled = false;
-      }
-    });
+  doneEnrollBtn.addEventListener("click", function () {
+    closeEnrollmentModal(false);
   });
-
-  saveEnrollBtn.addEventListener("click", async function () {
-    saveEnrollBtn.disabled = true;
-    try {
-      const res = await apiRequest("POST", "/api/enrollment/complete", {});
-      await closeEnrollmentModal(false);
-      showToast("Saved face profile (" + res.encodings_count + " angles). Ready to arm!", false);
-    } catch (err) {
-      saveEnrollBtn.disabled = false;
-      showToast(err.message, true);
-    }
-  });
+  reenrollBtn.addEventListener("click", openEnrollmentModal);
+  startAutoCaptureBtn.addEventListener("click", runAutoCapture);
 
   resetFaceBtn.addEventListener("click", async function () {
     if (!window.confirm("Delete your saved face profile and disarm FaceLock?")) {
@@ -485,6 +637,7 @@
     }
     try {
       await apiRequest("DELETE", "/api/enrollment");
+      enrollComplete = true;
       await closeEnrollmentModal(false);
       showToast("Face profile deleted.", false);
     } catch (err) {

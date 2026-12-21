@@ -170,13 +170,29 @@ class FaceLockTray:
         if self._on_quit is not None:
             self._on_quit()
 
+    def _make_mode_action(self, mode: GuardMode) -> Callable[[Any, Any], None]:
+        """Return an exact 2-arg ``(icon, item)`` action callback required by pystray."""
+
+        def _action(_icon: Any, _item: Any) -> None:
+            self.handle_select_mode(mode)
+
+        return _action
+
+    def _make_mode_checked(self, mode: GuardMode) -> Callable[[Any], bool]:
+        """Return an exact 1-arg ``(item)`` checked callback required by pystray."""
+
+        def _checked(_item: Any) -> bool:
+            return self.is_mode_selected(mode)
+
+        return _checked
+
     def build_menu(self) -> Any:
         pystray = self._load_pystray()
         mode_items = [
             pystray.MenuItem(
                 label,
-                lambda _icon, _item, m=mode: self.handle_select_mode(m),
-                checked=lambda _item, m=mode: self.is_mode_selected(m),
+                self._make_mode_action(mode),
+                checked=self._make_mode_checked(mode),
                 radio=True,
             )
             for mode, label in MODE_DISPLAY_NAMES

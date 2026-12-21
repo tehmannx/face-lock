@@ -118,7 +118,7 @@ def load_dotenv(env_path: Path | None = None) -> Path | None:
             key = key.strip()
             if key not in DOTENV_ALLOWED_KEYS:
                 continue
-            val = val.strip().strip('"').strip("'")
+            val = val.strip().strip('"').strip("'").strip()
             if not val:
                 continue
             if not os.environ.get(key, "").strip():

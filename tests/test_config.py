@@ -221,7 +221,7 @@ def test_load_dotenv_blank_repo_env_falls_back_to_user_env(
 ) -> None:
     """QA-003: Blank values in repo .env must not mask real credentials in ~/.face_lock/.env."""
     repo_env = tmp_path / "repo.env"
-    repo_env.write_text('FACEGUARD_TG_TOKEN=""\nFACEGUARD_TG_CHAT_ID=\n', encoding="utf-8")
+    repo_env.write_text('FACEGUARD_TG_TOKEN="   "\nFACEGUARD_TG_CHAT_ID=\n', encoding="utf-8")
 
     user_env = tmp_path / "user.env"
     user_env.write_text(
