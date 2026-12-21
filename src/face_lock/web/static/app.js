@@ -10,53 +10,77 @@
     walk_away: "Walk-Away Auto-Lock",
   };
 
-  const ENROLL_POSES = [
-    {
-      angle: "front",
-      stepNum: 1,
-      prompt: "Step 1/3: Look straight ahead — capturing automatically…",
-      settlePrompt: "Look straight ahead…",
-    },
-    {
-      angle: "left",
-      stepNum: 2,
-      prompt: "Step 2/3: Turn slightly left (~15°, keep both eyes visible)…",
-      settlePrompt: "Great! Now turn slightly left (~15°, keep both eyes visible)…",
-    },
-    {
-      angle: "right",
-      stepNum: 3,
-      prompt: "Step 3/3: Turn slightly right (~15°, keep both eyes visible)…",
-      settlePrompt: "Almost done! Turn slightly right (~15°, keep both eyes visible)…",
-    },
+  // Apple Face ID-style 5-sample continuous scan (~0.65s cadence, ~3-4s total).
+  const SCAN_STEPS = [
+    { angle: "front", prompt: "Look straight at the camera" },
+    { angle: "front", prompt: "Hold steady" },
+    { angle: "left", prompt: "Turn slightly left — keep eyes on screen" },
+    { angle: "right", prompt: "Turn slightly right — keep eyes on screen" },
+    { angle: "front", prompt: "Look straight — finishing up" },
   ];
-  const SAMPLES_PER_POSE = 2;
-  const TOTAL_REQUIRED = ENROLL_POSES.length * SAMPLES_PER_POSE;
+  const SCAN_TOTAL = SCAN_STEPS.length;
 
   let currentStatus = null;
+  let currentConfig = null;
+  let activeTab = "guard";
   let previewVisible = true;
   let previewObjectUrl = null;
-  let enrollModalOpen = false;
-  let enrollComplete = false;
-  let autoCaptureRunning = false;
-  let autoCaptureAbort = false;
-  let activePose = null;
-  let poseCounts = { front: 0, left: 0, right: 0 };
-  let toastTimer = null;
   let statusInFlight = false;
   let previewInFlight = false;
+  let toastTimer = null;
 
-  // DOM refs
-  const statusPill = document.getElementById("status-pill");
-  const enrollBadgeBtn = document.getElementById("enroll-badge-btn");
-  const enrollBadgeDot = document.getElementById("enroll-badge-dot");
-  const enrollBadgeText = document.getElementById("enroll-badge-text");
-  const armToggleBtn = document.getElementById("arm-toggle-btn");
+  // Onboarding & Scan state
+  let inOnboardingStep2 = false;
+  let onboardingCameraStarted = false;
+  let reenrollModalOpen = false;
+  let scanRunning = false;
+  let scanAbort = false;
+  let scanCompleted = false;
+
+  // DOM refs: Views & Toast
   const toastEl = document.getElementById("toast");
+  const onboardingView = document.getElementById("onboarding-view");
+  const dashboardView = document.getElementById("dashboard-view");
+
+  // Onboarding refs
+  const stepPill1 = document.getElementById("step-pill-1");
+  const stepPill2 = document.getElementById("step-pill-2");
+  const onboardStep1 = document.getElementById("onboard-step-1");
+  const onboardStep2 = document.getElementById("onboard-step-2");
+  const onboardScanPrompt = document.getElementById("onboard-scan-prompt");
+  const onboardFaceBadge = document.getElementById("onboard-face-badge");
+  const onboardPreviewWrap = document.getElementById("onboard-preview-wrap");
+  const onboardPreviewImg = document.getElementById("onboard-preview-img");
+  const onboardPreviewPlaceholder = document.getElementById("onboard-preview-placeholder");
+  const onboardProgressTrack = document.getElementById("onboard-progress-track");
+  const onboardProgressFill = document.getElementById("onboard-progress-fill");
+  const onboardProgressLabel = document.getElementById("onboard-progress-label");
+  const onboardStartScanBtn = document.getElementById("onboard-start-scan-btn");
+
+  const onboardTgToken = document.getElementById("onboard-tg-token");
+  const onboardTgChat = document.getElementById("onboard-tg-chat");
+  const onboardTgTestBtn = document.getElementById("onboard-tg-test-btn");
+  const onboardTgFeedback = document.getElementById("onboard-tg-feedback");
+  const onboardSaveContinueBtn = document.getElementById("onboard-save-continue-btn");
+  const onboardSkipBtn = document.getElementById("onboard-skip-btn");
+
+  // Dashboard refs
+  const statusPill = document.getElementById("status-pill");
+  const armToggleBtn = document.getElementById("arm-toggle-btn");
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  const tabPanels = {
+    guard: document.getElementById("tab-guard"),
+    snapshots: document.getElementById("tab-snapshots"),
+    settings: document.getElementById("tab-settings"),
+  };
+  const snapshotsCountBadge = document.getElementById("snapshots-count-badge");
+
+  const modeCards = document.querySelectorAll("[data-mode]");
+  const walkAwayInline = document.getElementById("walk-away-inline");
+  const walkAwayInput = document.getElementById("walk-away-input");
 
   const activeModeSummary = document.getElementById("active-mode-summary");
   const togglePreviewBtn = document.getElementById("toggle-preview-btn");
-  const openEnrollBtn = document.getElementById("open-enroll-btn");
   const previewImg = document.getElementById("preview-img");
   const previewPlaceholder = document.getElementById("preview-placeholder");
   const previewPlaceholderText = document.getElementById("preview-placeholder-text");
@@ -65,8 +89,9 @@
   const metricLastLock = document.getElementById("metric-last-lock");
   const activityList = document.getElementById("activity-list");
 
-  const modeCards = document.querySelectorAll("[data-mode]");
-  const walkAwayInput = document.getElementById("walk-away-input");
+  const snapshotsGrid = document.getElementById("snapshots-grid");
+  const refreshSnapsBtn = document.getElementById("refresh-snaps-btn");
+  const clearSnapsBtn = document.getElementById("clear-snaps-btn");
 
   const toleranceSlider = document.getElementById("tolerance-slider");
   const toleranceBadge = document.getElementById("tolerance-badge");
@@ -84,27 +109,25 @@
   const testTgBtn = document.getElementById("test-tg-btn");
   const tgTestFeedback = document.getElementById("tg-test-feedback");
 
-  const snapshotsGrid = document.getElementById("snapshots-grid");
-  const refreshSnapsBtn = document.getElementById("refresh-snaps-btn");
-  const clearSnapsBtn = document.getElementById("clear-snaps-btn");
-
-  const enrollModal = document.getElementById("enroll-modal");
-  const closeEnrollBtn = document.getElementById("close-enroll-btn");
-  const cancelEnrollBtn = document.getElementById("cancel-enroll-btn");
-  const startAutoCaptureBtn = document.getElementById("start-autocapture-btn");
-  const reenrollBtn = document.getElementById("reenroll-btn");
-  const doneEnrollBtn = document.getElementById("done-enroll-btn");
+  const profileSummary = document.getElementById("profile-summary");
+  const profileCountPill = document.getElementById("profile-count-pill");
+  const openReenrollBtn = document.getElementById("open-reenroll-btn");
   const resetFaceBtn = document.getElementById("reset-face-btn");
-  const enrollFaceBanner = document.getElementById("enroll-face-banner");
-  const enrollPreviewWrap = document.getElementById("enroll-preview-wrap");
-  const enrollPreviewImg = document.getElementById("enroll-preview-img");
-  const enrollPreviewPlaceholder = document.getElementById("enroll-preview-placeholder");
-  const enrollBody = document.getElementById("enroll-body");
-  const enrollDoneBox = document.getElementById("enroll-done-box");
-  const enrollDoneSub = document.getElementById("enroll-done-sub");
-  const enrollProgressLabel = document.getElementById("enroll-progress-label");
-  const enrollProgressTrack = document.getElementById("enroll-progress-track");
-  const enrollProgressFill = document.getElementById("enroll-progress-fill");
+
+  // Re-enroll modal refs
+  const reenrollModal = document.getElementById("reenroll-modal");
+  const closeReenrollBtn = document.getElementById("close-reenroll-btn");
+  const cancelReenrollBtn = document.getElementById("cancel-reenroll-btn");
+  const modalScanPrompt = document.getElementById("modal-scan-prompt");
+  const modalFaceBadge = document.getElementById("modal-face-badge");
+  const modalPreviewWrap = document.getElementById("modal-preview-wrap");
+  const modalPreviewImg = document.getElementById("modal-preview-img");
+  const modalPreviewPlaceholder = document.getElementById("modal-preview-placeholder");
+  const modalProgressTrack = document.getElementById("modal-progress-track");
+  const modalProgressFill = document.getElementById("modal-progress-fill");
+  const modalProgressLabel = document.getElementById("modal-progress-label");
+  const modalStartScanBtn = document.getElementById("modal-start-scan-btn");
+  const modalDoneBtn = document.getElementById("modal-done-btn");
 
   function showToast(message, isError) {
     toastEl.textContent = message;
@@ -115,6 +138,12 @@
     toastTimer = setTimeout(function () {
       toastEl.className = "toast hidden";
     }, 4500);
+  }
+
+  function sleepMs(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
   }
 
   async function apiRequest(method, url, body) {
@@ -161,28 +190,154 @@
     toleranceBadge.textContent = formatToleranceLabel(toleranceSlider.value);
   }
 
+  function setActiveTab(tabName) {
+    activeTab = tabName;
+    tabBtns.forEach(function (btn) {
+      const isSelected = btn.getAttribute("data-tab") === tabName;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+    });
+    Object.keys(tabPanels).forEach(function (key) {
+      tabPanels[key].classList.toggle("hidden", key !== tabName);
+    });
+    if (tabName === "snapshots") {
+      refreshSnapshots();
+    }
+  }
+
+  function getScanUI(mode) {
+    if (mode === "onboarding") {
+      return {
+        promptEl: onboardScanPrompt,
+        badgeEl: onboardFaceBadge,
+        wrapEl: onboardPreviewWrap,
+        imgEl: onboardPreviewImg,
+        placeholderEl: onboardPreviewPlaceholder,
+        trackEl: onboardProgressTrack,
+        fillEl: onboardProgressFill,
+        labelEl: onboardProgressLabel,
+        startBtn: onboardStartScanBtn,
+      };
+    }
+    return {
+      promptEl: modalScanPrompt,
+      badgeEl: modalFaceBadge,
+      wrapEl: modalPreviewWrap,
+      imgEl: modalPreviewImg,
+      placeholderEl: modalPreviewPlaceholder,
+      trackEl: modalProgressTrack,
+      fillEl: modalProgressFill,
+      labelEl: modalProgressLabel,
+      startBtn: modalStartScanBtn,
+    };
+  }
+
+  function setScanProgress(ui, count) {
+    const clamped = Math.max(0, Math.min(SCAN_TOTAL, count));
+    const pct = Math.round((clamped / SCAN_TOTAL) * 100);
+    ui.trackEl.setAttribute("aria-valuenow", String(clamped));
+    ui.fillEl.style.width = pct + "%";
+    ui.labelEl.textContent = clamped + " / " + SCAN_TOTAL;
+  }
+
+  function pulsePreview(wrapEl) {
+    wrapEl.classList.add("capture-pulse");
+    setTimeout(function () {
+      wrapEl.classList.remove("capture-pulse");
+    }, 220);
+  }
+
+  function updateFaceBadge(badgeEl, faceCount) {
+    if (faceCount === 1) {
+      badgeEl.textContent = "Face locked ✓";
+      badgeEl.className = "face-badge badge-ok";
+    } else if (faceCount === 0) {
+      badgeEl.textContent = "Center your face";
+      badgeEl.className = "face-badge badge-warn";
+    } else if (typeof faceCount === "number" && faceCount > 1) {
+      badgeEl.textContent = "Multiple faces — ask bystanders to step aside";
+      badgeEl.className = "face-badge badge-err";
+    } else {
+      badgeEl.textContent = "Position your face in frame";
+      badgeEl.className = "face-badge badge-neutral";
+    }
+  }
+
+  async function ensureOnboardingCameraStarted() {
+    if (onboardingCameraStarted) {
+      return;
+    }
+    onboardingCameraStarted = true;
+    const ui = getScanUI("onboarding");
+    setScanProgress(ui, 0);
+    ui.promptEl.textContent = "Look straight at the camera";
+    ui.badgeEl.textContent = "Connecting camera…";
+    ui.badgeEl.className = "face-badge badge-neutral";
+    ui.startBtn.disabled = false;
+    ui.startBtn.textContent = "Start Face Scan";
+    try {
+      await apiRequest("POST", "/api/enrollment/start", {});
+    } catch (err) {
+      onboardingCameraStarted = false;
+      ui.badgeEl.textContent = err.message;
+      ui.badgeEl.className = "face-badge badge-err";
+    }
+  }
+
+  function showOnboardingStep(stepNum) {
+    if (stepNum === 1) {
+      inOnboardingStep2 = false;
+      stepPill1.className = "step-pill active";
+      stepPill2.className = "step-pill";
+      onboardStep1.classList.remove("hidden");
+      onboardStep2.classList.add("hidden");
+      ensureOnboardingCameraStarted();
+    } else {
+      inOnboardingStep2 = true;
+      stepPill1.className = "step-pill done";
+      stepPill2.className = "step-pill active";
+      onboardStep1.classList.add("hidden");
+      onboardStep2.classList.remove("hidden");
+      if (currentConfig && currentConfig.tg_configured) {
+        onboardSaveContinueBtn.textContent = "Continue to Dashboard";
+      } else {
+        onboardSaveContinueBtn.textContent = "Save & Open Dashboard";
+      }
+    }
+  }
+
+  function syncTopLevelView(st) {
+    if (!st.enrolled) {
+      onboardingView.classList.remove("hidden");
+      dashboardView.classList.add("hidden");
+      showOnboardingStep(1);
+      return;
+    }
+    if (inOnboardingStep2) {
+      onboardingView.classList.remove("hidden");
+      dashboardView.classList.add("hidden");
+      return;
+    }
+    onboardingCameraStarted = false;
+    onboardingView.classList.add("hidden");
+    dashboardView.classList.remove("hidden");
+  }
+
   function renderStatus(st) {
     currentStatus = st;
-    const state = st.state || "disarmed";
+    syncTopLevelView(st);
 
+    const state = st.state || "disarmed";
     const pillMap = {
       armed: { text: "ARMED", cls: "pill pill-armed" },
       disarmed: { text: "DISARMED", cls: "pill pill-disarmed" },
       locked: { text: "LOCKED", cls: "pill pill-locked" },
-      enrolling: { text: "ENROLLING", cls: "pill pill-enrolling" },
+      enrolling: { text: "SCANNING", cls: "pill pill-enrolling" },
       camera_error: { text: "CAMERA ERROR", cls: "pill pill-error" },
     };
     const pillInfo = pillMap[state] || pillMap.disarmed;
     statusPill.textContent = pillInfo.text;
     statusPill.className = pillInfo.cls;
-
-    if (st.enrolled) {
-      enrollBadgeDot.className = "dot dot-ok";
-      enrollBadgeText.textContent = "Enrolled (" + st.encodings_count + ")";
-    } else {
-      enrollBadgeDot.className = "dot dot-warn";
-      enrollBadgeText.textContent = "Not Enrolled";
-    }
 
     if (st.armed) {
       armToggleBtn.textContent = "Disarm";
@@ -195,16 +350,21 @@
     }
 
     const modeLabel = MODE_LABELS[st.mode] || st.mode;
-    activeModeSummary.textContent = "Mode: " + modeLabel + " · Camera " + (st.camera_state || "idle");
+    activeModeSummary.textContent =
+      "Mode: " + modeLabel + " · Camera " + (st.camera_state || "idle");
     metricCamera.textContent = (st.camera_state || "idle").toUpperCase();
-    metricStreak.textContent = String(st.unknown_streak || 0) + " / " + String(st.streak_limit || 2);
-    metricLastLock.textContent = st.last_lock_reason ? st.last_lock_reason.replace("_", " ") : "None";
+    metricStreak.textContent =
+      String(st.unknown_streak || 0) + " / " + String(st.streak_limit || 2);
+    metricLastLock.textContent = st.last_lock_reason
+      ? st.last_lock_reason.replace("_", " ")
+      : "None";
 
     modeCards.forEach(function (card) {
       const active = card.getAttribute("data-mode") === st.mode;
       card.classList.toggle("active", active);
       card.setAttribute("aria-pressed", active ? "true" : "false");
     });
+    walkAwayInline.classList.toggle("hidden", st.mode !== "walk_away");
 
     if (st.tg_configured) {
       tgStatusPill.textContent = "Configured";
@@ -214,21 +374,19 @@
       tgStatusPill.className = "pill pill-muted";
     }
 
-    // Update enrollment face banner while idle (before Start Auto-Capture is running)
-    if (enrollModalOpen && !autoCaptureRunning && !enrollComplete && st.enrollment && st.enrollment.active) {
+    if (st.enrolled) {
+      profileCountPill.textContent = "Enrolled (" + st.encodings_count + " samples)";
+      profileSummary.textContent =
+        st.encodings_count + " local face encodings stored in ~/.face_lock/encodings.npz.";
+    }
+
+    // Live single-face status badge during onboarding or re-enroll modal
+    if (st.enrollment && st.enrollment.active && !scanRunning) {
       const count = st.enrollment.live_face_count;
-      if (count === 1) {
-        enrollFaceBanner.textContent = "1 face detected — click Start Auto-Capture when ready";
-        enrollFaceBanner.className = "face-banner banner-ok";
-      } else if (count === 0) {
-        enrollFaceBanner.textContent = "No face detected — center your face in front of the camera";
-        enrollFaceBanner.className = "face-banner banner-warn";
-      } else if (typeof count === "number" && count > 1) {
-        enrollFaceBanner.textContent = "Multiple faces detected (" + count + ") — ask bystanders to step aside";
-        enrollFaceBanner.className = "face-banner banner-err";
-      } else {
-        enrollFaceBanner.textContent = "Camera ready — position your face in the frame";
-        enrollFaceBanner.className = "face-banner banner-neutral";
+      if (!st.enrolled && !inOnboardingStep2) {
+        updateFaceBadge(onboardFaceBadge, count);
+      } else if (reenrollModalOpen && !scanCompleted) {
+        updateFaceBadge(modalFaceBadge, count);
       }
     }
 
@@ -263,6 +421,7 @@
   }
 
   function applyConfigToForm(cfg) {
+    currentConfig = cfg;
     toleranceSlider.value = String(cfg.tolerance);
     updateToleranceBadge();
     streakInput.value = String(cfg.streak_limit);
@@ -273,11 +432,16 @@
 
     tgChatInput.value = cfg.tg_chat_id || "";
     tgTokenInput.value = "";
+    onboardTgChat.value = cfg.tg_chat_id || "";
+    onboardTgToken.value = "";
     if (cfg.tg_token_set && cfg.tg_token_masked) {
-      tgTokenInput.placeholder = "Saved (" + cfg.tg_token_masked + ")";
+      const ph = "Saved (" + cfg.tg_token_masked + ")";
+      tgTokenInput.placeholder = ph;
+      onboardTgToken.placeholder = ph;
       clearTgBtn.classList.remove("hidden");
     } else {
       tgTokenInput.placeholder = "123456789:ABCdef...";
+      onboardTgToken.placeholder = "123456789:ABCdef...";
       clearTgBtn.classList.add("hidden");
     }
   }
@@ -294,6 +458,14 @@
     try {
       const data = await apiRequest("GET", "/api/snapshots");
       const list = data.snapshots || [];
+
+      if (list.length > 0) {
+        snapshotsCountBadge.textContent = String(list.length);
+        snapshotsCountBadge.classList.remove("hidden");
+      } else {
+        snapshotsCountBadge.classList.add("hidden");
+      }
+
       snapshotsGrid.textContent = "";
       if (!list.length) {
         const p = document.createElement("p");
@@ -344,23 +516,38 @@
     if (previewInFlight || document.hidden) {
       return;
     }
-    const targetImg = enrollModalOpen ? enrollPreviewImg : previewImg;
-    const targetPlaceholder = enrollModalOpen ? enrollPreviewPlaceholder : previewPlaceholder;
 
-    if (!enrollModalOpen && !previewVisible) {
-      previewImg.classList.add("hidden");
-      previewPlaceholder.classList.remove("hidden");
-      previewPlaceholderText.textContent = "Preview hidden.";
-      return;
+    let targetImg = previewImg;
+    let targetPlaceholder = previewPlaceholder;
+    let shouldFetch = false;
+
+    if (currentStatus && !currentStatus.enrolled && !inOnboardingStep2) {
+      targetImg = onboardPreviewImg;
+      targetPlaceholder = onboardPreviewPlaceholder;
+      shouldFetch = Boolean(currentStatus.enrolling);
+    } else if (reenrollModalOpen && !scanCompleted) {
+      targetImg = modalPreviewImg;
+      targetPlaceholder = modalPreviewPlaceholder;
+      shouldFetch = true;
+    } else if (currentStatus && currentStatus.enrolled && !inOnboardingStep2 && activeTab === "guard") {
+      if (!previewVisible) {
+        previewImg.classList.add("hidden");
+        previewPlaceholder.classList.remove("hidden");
+        previewPlaceholderText.textContent = "Preview hidden.";
+        return;
+      }
+      if (currentStatus.camera_state === "idle" || currentStatus.camera_state === "paused") {
+        previewImg.classList.add("hidden");
+        previewPlaceholder.classList.remove("hidden");
+        previewPlaceholderText.textContent = currentStatus.paused_for_lock
+          ? "Screen locked — camera paused until unlock."
+          : "Camera idle — arm protection to start monitoring.";
+        return;
+      }
+      shouldFetch = true;
     }
 
-    if (!enrollModalOpen && (!currentStatus || currentStatus.camera_state === "idle" || currentStatus.camera_state === "paused")) {
-      previewImg.classList.add("hidden");
-      previewPlaceholder.classList.remove("hidden");
-      previewPlaceholderText.textContent =
-        currentStatus && currentStatus.paused_for_lock
-          ? "Screen locked — camera paused until unlock."
-          : "Camera idle — arm protection or start enrollment to view preview.";
+    if (!shouldFetch) {
       return;
     }
 
@@ -391,203 +578,219 @@
     }
   }
 
-  function sleepMs(ms) {
-    return new Promise(function (resolve) {
-      setTimeout(resolve, ms);
-    });
-  }
+  async function runContinuousScan(mode) {
+    if (scanRunning) {
+      return;
+    }
+    const ui = getScanUI(mode);
+    scanRunning = true;
+    scanAbort = false;
+    scanCompleted = false;
+    ui.startBtn.disabled = true;
+    ui.startBtn.textContent = "Scanning…";
+    setScanProgress(ui, 0);
 
-  function flashPreviewCapture() {
-    enrollPreviewWrap.classList.add("capture-flash");
-    setTimeout(function () {
-      enrollPreviewWrap.classList.remove("capture-flash");
-    }, 240);
-  }
+    let captured = 0;
+    try {
+      while (captured < SCAN_TOTAL) {
+        if (scanAbort) {
+          return;
+        }
+        const step = SCAN_STEPS[captured];
+        ui.promptEl.textContent = step.prompt;
+        ui.badgeEl.textContent = "Capturing " + (captured + 1) + " of " + SCAN_TOTAL + "…";
+        ui.badgeEl.className = "face-badge badge-ok";
 
-  function updateEnrollmentUI() {
-    let total = 0;
-    ENROLL_POSES.forEach(function (pose) {
-      const count = poseCounts[pose.angle] || 0;
-      total += count;
-      const stepEl = document.querySelector('.enroll-step[data-angle="' + pose.angle + '"]');
-      const stateEl = document.getElementById("angle-state-" + pose.angle);
-      const done = count >= SAMPLES_PER_POSE;
-      const isCurrent = activePose === pose.angle && !done;
-      if (stepEl) {
-        stepEl.classList.toggle("captured", done);
-        stepEl.classList.toggle("active", isCurrent);
+        let res;
+        try {
+          res = await apiRequest("POST", "/api/enrollment/capture", { angle: step.angle });
+        } catch (err) {
+          showToast(err.message, true);
+          await sleepMs(750);
+          continue;
+        }
+
+        if (scanAbort) {
+          return;
+        }
+
+        if (res.accepted) {
+          captured = res.total_captured || captured + 1;
+          setScanProgress(ui, captured);
+          pulsePreview(ui.wrapEl);
+          if (captured < SCAN_TOTAL) {
+            await sleepMs(650);
+          }
+        } else if (res.status === "multiple_faces") {
+          ui.promptEl.textContent = "Only 1 face allowed — bystanders blocked";
+          ui.badgeEl.textContent = "Multiple faces — ask bystanders to step aside";
+          ui.badgeEl.className = "face-badge badge-err";
+          await sleepMs(700);
+        } else if (res.status === "no_face") {
+          ui.promptEl.textContent = "Turn slightly back — keep both eyes visible";
+          ui.badgeEl.textContent = "Center your face";
+          ui.badgeEl.className = "face-badge badge-warn";
+          await sleepMs(550);
+        } else {
+          ui.promptEl.textContent = res.message || "Hold steady…";
+          ui.badgeEl.textContent = "Retrying…";
+          ui.badgeEl.className = "face-badge badge-warn";
+          await sleepMs(600);
+        }
       }
-      if (stateEl) {
-        stateEl.textContent = done
-          ? "Captured ✓ (" + count + " / " + SAMPLES_PER_POSE + ")"
-          : count + " / " + SAMPLES_PER_POSE + " captured";
+
+      if (scanAbort) {
+        return;
       }
-    });
-    const pct = Math.min(100, Math.round((total / TOTAL_REQUIRED) * 100));
-    enrollProgressLabel.textContent = total + " / " + TOTAL_REQUIRED + " samples";
-    enrollProgressTrack.setAttribute("aria-valuenow", String(total));
-    enrollProgressFill.style.width = pct + "%";
+
+      ui.promptEl.textContent = "Saving face profile…";
+      ui.badgeEl.textContent = "Almost done";
+      ui.badgeEl.className = "face-badge badge-neutral";
+
+      await apiRequest("POST", "/api/enrollment/complete", {});
+      scanCompleted = true;
+
+      if (mode === "onboarding") {
+        onboardingCameraStarted = false;
+        inOnboardingStep2 = true;
+        await pollStatus();
+        showOnboardingStep(2);
+      } else {
+        ui.promptEl.textContent = "Face Profile Updated ✓";
+        ui.badgeEl.textContent = "Ready to arm";
+        ui.badgeEl.className = "face-badge badge-ok";
+        modalStartScanBtn.classList.add("hidden");
+        cancelReenrollBtn.classList.add("hidden");
+        modalDoneBtn.classList.remove("hidden");
+        await pollStatus();
+        showToast("Face profile updated ✓", false);
+      }
+    } catch (err) {
+      if (!scanAbort) {
+        showToast("Scan error: " + err.message, true);
+        ui.startBtn.disabled = false;
+        ui.startBtn.textContent = "Retry Face Scan";
+      }
+    } finally {
+      scanRunning = false;
+    }
   }
 
-  async function openEnrollmentModal() {
-    autoCaptureAbort = false;
-    autoCaptureRunning = false;
-    enrollComplete = false;
-    activePose = null;
-    poseCounts = { front: 0, left: 0, right: 0 };
-    updateEnrollmentUI();
+  async function openReenrollModal() {
+    scanAbort = false;
+    scanRunning = false;
+    scanCompleted = false;
+    const ui = getScanUI("modal");
+    setScanProgress(ui, 0);
+    ui.promptEl.textContent = "Look straight at the camera";
+    ui.badgeEl.textContent = "Connecting camera…";
+    ui.badgeEl.className = "face-badge badge-neutral";
+    modalPreviewImg.classList.add("hidden");
+    modalPreviewPlaceholder.classList.remove("hidden");
+    modalStartScanBtn.classList.remove("hidden");
+    modalStartScanBtn.disabled = false;
+    modalStartScanBtn.textContent = "Start Face Scan";
+    cancelReenrollBtn.classList.remove("hidden");
+    modalDoneBtn.classList.add("hidden");
 
-    enrollDoneBox.classList.add("hidden");
-    enrollBody.classList.remove("hidden");
-    startAutoCaptureBtn.classList.remove("hidden");
-    startAutoCaptureBtn.disabled = false;
-    startAutoCaptureBtn.textContent = "Start Auto-Capture";
-    cancelEnrollBtn.classList.remove("hidden");
-    reenrollBtn.classList.add("hidden");
-    doneEnrollBtn.classList.add("hidden");
-
-    enrollFaceBanner.textContent = "Starting camera…";
-    enrollFaceBanner.className = "face-banner banner-neutral";
-    enrollPreviewImg.classList.add("hidden");
-    enrollPreviewPlaceholder.classList.remove("hidden");
-    enrollModal.classList.remove("hidden");
-    enrollModalOpen = true;
+    reenrollModalOpen = true;
+    reenrollModal.classList.remove("hidden");
 
     try {
       await apiRequest("POST", "/api/enrollment/start", {});
       await pollStatus();
     } catch (err) {
-      enrollModalOpen = false;
-      enrollModal.classList.add("hidden");
-      showToast("Could not start enrollment: " + err.message, true);
+      reenrollModalOpen = false;
+      reenrollModal.classList.add("hidden");
+      showToast("Could not open camera: " + err.message, true);
     }
   }
 
-  async function closeEnrollmentModal(sendCancel) {
-    autoCaptureAbort = true;
-    autoCaptureRunning = false;
-    activePose = null;
-    enrollModalOpen = false;
-    enrollModal.classList.add("hidden");
-    if (sendCancel && !enrollComplete) {
+  async function closeReenrollModal(sendCancel) {
+    scanAbort = true;
+    scanRunning = false;
+    reenrollModalOpen = false;
+    reenrollModal.classList.add("hidden");
+    if (sendCancel && !scanCompleted) {
       try {
         await apiRequest("POST", "/api/enrollment/cancel", {});
       } catch (_err) {
-        // Ignore if already closed.
+        // Ignore if already ended.
       }
     }
     await pollStatus();
   }
 
-  async function runAutoCapture() {
-    if (autoCaptureRunning || enrollComplete) {
-      return;
-    }
-    autoCaptureRunning = true;
-    autoCaptureAbort = false;
-    startAutoCaptureBtn.disabled = true;
-    startAutoCaptureBtn.textContent = "Capturing…";
+  // ================================================================
+  // Event Listeners
+  // ================================================================
 
+  onboardStartScanBtn.addEventListener("click", function () {
+    runContinuousScan("onboarding");
+  });
+
+  onboardTgTestBtn.addEventListener("click", async function () {
+    onboardTgTestBtn.disabled = true;
+    onboardTgTestBtn.textContent = "Sending…";
+    onboardTgFeedback.textContent = "";
+    onboardTgFeedback.className = "feedback-text";
     try {
-      for (let i = 0; i < ENROLL_POSES.length; i += 1) {
-        if (autoCaptureAbort || !enrollModalOpen) {
-          return;
-        }
-        const pose = ENROLL_POSES[i];
-        activePose = pose.angle;
-        updateEnrollmentUI();
-
-        if (i > 0) {
-          enrollFaceBanner.textContent = pose.settlePrompt;
-          enrollFaceBanner.className = "face-banner banner-neutral";
-          await sleepMs(1200);
-          if (autoCaptureAbort || !enrollModalOpen) {
-            return;
-          }
-        }
-
-        while ((poseCounts[pose.angle] || 0) < SAMPLES_PER_POSE) {
-          if (autoCaptureAbort || !enrollModalOpen) {
-            return;
-          }
-          enrollFaceBanner.textContent = pose.prompt;
-          enrollFaceBanner.className = "face-banner banner-ok";
-
-          let res;
-          try {
-            res = await apiRequest("POST", "/api/enrollment/capture", { angle: pose.angle });
-          } catch (err) {
-            showToast(err.message, true);
-            await sleepMs(900);
-            continue;
-          }
-
-          if (autoCaptureAbort || !enrollModalOpen) {
-            return;
-          }
-
-          if (res.accepted) {
-            poseCounts[pose.angle] = res.pose_samples || (poseCounts[pose.angle] || 0) + 1;
-            flashPreviewCapture();
-            updateEnrollmentUI();
-            if (poseCounts[pose.angle] < SAMPLES_PER_POSE) {
-              await sleepMs(800);
-            }
-          } else if (res.status === "multiple_faces") {
-            enrollFaceBanner.textContent =
-              "Multiple faces detected — ask bystanders to step aside";
-            enrollFaceBanner.className = "face-banner banner-err";
-            await sleepMs(800);
-          } else if (res.status === "no_face") {
-            enrollFaceBanner.textContent =
-              "Face lost — turn back slightly so both eyes are visible";
-            enrollFaceBanner.className = "face-banner banner-warn";
-            await sleepMs(650);
-          } else {
-            enrollFaceBanner.textContent = res.message || "Hold still — retrying capture…";
-            enrollFaceBanner.className = "face-banner banner-warn";
-            await sleepMs(750);
-          }
-        }
+      const payload = { tg_chat_id: onboardTgChat.value.trim() };
+      const rawToken = onboardTgToken.value.trim();
+      if (rawToken) {
+        payload.tg_token = rawToken;
       }
-
-      if (autoCaptureAbort || !enrollModalOpen) {
-        return;
+      if (payload.tg_chat_id || payload.tg_token) {
+        const cfg = await apiRequest("POST", "/api/config", payload);
+        applyConfigToForm(cfg);
       }
-
-      activePose = null;
-      updateEnrollmentUI();
-      enrollFaceBanner.textContent = "Saving face profile…";
-      enrollFaceBanner.className = "face-banner banner-neutral";
-
-      const completed = await apiRequest("POST", "/api/enrollment/complete", {});
-      enrollComplete = true;
-      enrollFaceBanner.textContent = "Face Profile Enrolled ✓";
-      enrollFaceBanner.className = "face-banner banner-ok";
-      enrollDoneSub.textContent =
-        "Saved " +
-        (completed.encodings_count || TOTAL_REQUIRED) +
-        " face encodings and hot-reloaded — ready to arm immediately.";
-      enrollBody.classList.add("hidden");
-      enrollDoneBox.classList.remove("hidden");
-      startAutoCaptureBtn.classList.add("hidden");
-      cancelEnrollBtn.classList.add("hidden");
-      reenrollBtn.classList.remove("hidden");
-      doneEnrollBtn.classList.remove("hidden");
-      await pollStatus();
-      showToast("Face Profile Enrolled ✓ — ready to arm!", false);
+      await apiRequest("POST", "/api/telegram/test", {});
+      onboardTgFeedback.textContent = "Test alert delivered ✓";
+      onboardTgFeedback.className = "feedback-text feedback-ok";
     } catch (err) {
-      if (!autoCaptureAbort) {
-        showToast("Enrollment error: " + err.message, true);
-        startAutoCaptureBtn.disabled = false;
-        startAutoCaptureBtn.textContent = "Resume Auto-Capture";
-      }
+      onboardTgFeedback.textContent = err.message;
+      onboardTgFeedback.className = "feedback-text feedback-err";
     } finally {
-      autoCaptureRunning = false;
+      onboardTgTestBtn.disabled = false;
+      onboardTgTestBtn.textContent = "Send Test Alert";
     }
-  }
+  });
 
-  // Event listeners
+  onboardSaveContinueBtn.addEventListener("click", async function () {
+    onboardSaveContinueBtn.disabled = true;
+    try {
+      const payload = { tg_chat_id: onboardTgChat.value.trim() };
+      const rawToken = onboardTgToken.value.trim();
+      if (rawToken) {
+        payload.tg_token = rawToken;
+      }
+      if (payload.tg_chat_id || payload.tg_token) {
+        const cfg = await apiRequest("POST", "/api/config", payload);
+        applyConfigToForm(cfg);
+      }
+      inOnboardingStep2 = false;
+      await pollStatus();
+      setActiveTab("guard");
+      showToast("FaceLock is ready — click Arm Guard whenever you want protection.", false);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      onboardSaveContinueBtn.disabled = false;
+    }
+  });
+
+  onboardSkipBtn.addEventListener("click", async function () {
+    inOnboardingStep2 = false;
+    await pollStatus();
+    setActiveTab("guard");
+  });
+
+  tabBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setActiveTab(btn.getAttribute("data-tab") || "guard");
+    });
+  });
+
   armToggleBtn.addEventListener("click", async function () {
     armToggleBtn.disabled = true;
     try {
@@ -614,35 +817,6 @@
     previewVisible = !previewVisible;
     togglePreviewBtn.textContent = previewVisible ? "Hide Preview" : "Show Preview";
     pollPreview();
-  });
-
-  openEnrollBtn.addEventListener("click", openEnrollmentModal);
-  enrollBadgeBtn.addEventListener("click", openEnrollmentModal);
-
-  closeEnrollBtn.addEventListener("click", function () {
-    closeEnrollmentModal(true);
-  });
-  cancelEnrollBtn.addEventListener("click", function () {
-    closeEnrollmentModal(true);
-  });
-  doneEnrollBtn.addEventListener("click", function () {
-    closeEnrollmentModal(false);
-  });
-  reenrollBtn.addEventListener("click", openEnrollmentModal);
-  startAutoCaptureBtn.addEventListener("click", runAutoCapture);
-
-  resetFaceBtn.addEventListener("click", async function () {
-    if (!window.confirm("Delete your saved face profile and disarm FaceLock?")) {
-      return;
-    }
-    try {
-      await apiRequest("DELETE", "/api/enrollment");
-      enrollComplete = true;
-      await closeEnrollmentModal(false);
-      showToast("Face profile deleted.", false);
-    } catch (err) {
-      showToast(err.message, true);
-    }
   });
 
   modeCards.forEach(function (card) {
@@ -752,6 +926,35 @@
     }
   });
 
+  openReenrollBtn.addEventListener("click", openReenrollModal);
+  closeReenrollBtn.addEventListener("click", function () {
+    closeReenrollModal(true);
+  });
+  cancelReenrollBtn.addEventListener("click", function () {
+    closeReenrollModal(true);
+  });
+  modalDoneBtn.addEventListener("click", function () {
+    closeReenrollModal(false);
+  });
+  modalStartScanBtn.addEventListener("click", function () {
+    runContinuousScan("modal");
+  });
+
+  resetFaceBtn.addEventListener("click", async function () {
+    if (!window.confirm("Delete your saved face profile and return to Face Setup?")) {
+      return;
+    }
+    try {
+      await apiRequest("DELETE", "/api/enrollment");
+      onboardingCameraStarted = false;
+      inOnboardingStep2 = false;
+      await pollStatus();
+      showToast("Face profile deleted.", false);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   refreshSnapsBtn.addEventListener("click", refreshSnapshots);
 
   clearSnapsBtn.addEventListener("click", async function () {
@@ -781,7 +984,7 @@
     }, 350);
   }
 
-  // Initial load & self-scheduling polling loops (prevents overlapping request pileups)
+  // Initial load & self-scheduling polling loops
   async function init() {
     try {
       const cfg = await apiRequest("GET", "/api/config");

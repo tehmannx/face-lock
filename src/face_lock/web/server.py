@@ -429,11 +429,11 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body(required=True)
                 if body is None:
                     return
-                angle = body.get("angle")
+                angle = body.get("angle", "auto")
                 if not isinstance(angle, str):
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {"error": "Field 'angle' must be 'front', 'left', or 'right'."},
+                        {"error": "Field 'angle' must be 'front', 'left', 'right', or 'auto'."},
                     )
                     return
                 self._send_json(

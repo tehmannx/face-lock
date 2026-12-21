@@ -59,8 +59,8 @@ from face_lock.storage import (
 
 logger = logging.getLogger(__name__)
 
-ENROLLMENT_ANGLES: tuple[str, ...] = ("front", "left", "right")
-SAMPLES_PER_POSE: int = 2
+ENROLLMENT_ANGLES: tuple[str, ...] = ("front", "left", "right", "auto")
+ENROLLMENT_TARGET_SAMPLES: int = 5
 ENROLLMENT_PREVIEW_MAX_WIDTH: int = 640
 SNAPSHOT_FILENAME_RE = re.compile(r"^intruder_\d{8}_\d{6}_\d{6}\.jpg$")
 EVENT_HISTORY_LIMIT = 25
@@ -213,12 +213,11 @@ class FaceLockController:
         self._last_lock_reason: str | None = None
         self._last_lock_time: float | None = None
 
-        # Guided 3-angle enrollment state (mutually exclusive with MonitorEngine).
+        # Guided 5-sample continuous enrollment state (mutually exclusive with MonitorEngine).
         self._enrolling: bool = False
         self._enrollment_grabber: _FrameGrabber | None = None
-        self._enrollment_samples: dict[str, list[np.ndarray]] = {
-            angle: [] for angle in ENROLLMENT_ANGLES
-        }
+        self._enrollment_vectors: list[np.ndarray] = []
+        self._enrollment_angle_tags: list[str] = []
         self._enrollment_live_face_count: int | None = None
 
         self._reload_encodings_locked()
@@ -339,21 +338,8 @@ class FaceLockController:
             enrolling = self._enrolling
             enrolled = self._known_encodings is not None and int(self._known_encodings.shape[0]) > 0
             encodings_count = int(self._known_encodings.shape[0]) if enrolled else 0
-            captured_angles = [
-                angle
-                for angle in ENROLLMENT_ANGLES
-                if len(self._enrollment_samples.get(angle, ())) > 0
-            ]
-            completed_angles = [
-                angle
-                for angle in ENROLLMENT_ANGLES
-                if len(self._enrollment_samples.get(angle, ())) >= SAMPLES_PER_POSE
-            ]
-            pose_counts = {
-                angle: len(self._enrollment_samples.get(angle, ()))
-                for angle in ENROLLMENT_ANGLES
-            }
-            total_captured = sum(pose_counts.values())
+            total_captured = len(self._enrollment_vectors)
+            captured_angles = list(self._enrollment_angle_tags)
             live_faces = self._enrollment_live_face_count
             cfg = replace(self._config)
             last_error = self._last_error
@@ -436,12 +422,8 @@ class FaceLockController:
             "enrollment": {
                 "active": enrolling,
                 "captured_angles": captured_angles,
-                "completed_angles": completed_angles,
-                "pose_counts": pose_counts,
-                "samples_per_pose": SAMPLES_PER_POSE,
                 "total_captured": total_captured,
-                "total_required": len(ENROLLMENT_ANGLES) * SAMPLES_PER_POSE,
-                "total_angles": len(ENROLLMENT_ANGLES),
+                "total_required": ENROLLMENT_TARGET_SAMPLES,
                 "live_face_count": live_faces,
             },
             "events": events,
@@ -691,24 +673,23 @@ class FaceLockController:
             grabber = _FrameGrabber(cap)
             grabber.wait_ready(timeout=1.5)
             self._enrollment_grabber = grabber
-            self._enrollment_samples = {angle: [] for angle in ENROLLMENT_ANGLES}
+            self._enrollment_vectors = []
+            self._enrollment_angle_tags = []
             self._enrollment_live_face_count = None
             self._enrolling = True
             self._last_error = ""
 
-        self._record_event("enrollment_started", "Face enrollment started.")
+        self._record_event("enrollment_started", "Face scan started.")
         self._notify_status_change()
         return {
             "active": True,
-            "angles": list(ENROLLMENT_ANGLES),
-            "samples_per_pose": SAMPLES_PER_POSE,
-            "total_required": len(ENROLLMENT_ANGLES) * SAMPLES_PER_POSE,
+            "total_required": ENROLLMENT_TARGET_SAMPLES,
+            "total_captured": 0,
             "captured_angles": [],
-            "completed_angles": [],
         }
 
-    def capture_enrollment_angle(self, angle: str) -> dict[str, Any]:
-        """Capture and strictly validate a single-face frame for ``front|left|right``."""
+    def capture_enrollment_angle(self, angle: str = "auto") -> dict[str, Any]:
+        """Capture and strictly validate a single-face enrollment sample."""
         if angle not in ENROLLMENT_ANGLES:
             raise ControllerError(
                 f"Invalid angle {angle!r}; expected one of {ENROLLMENT_ANGLES}.",
@@ -723,22 +704,17 @@ class FaceLockController:
                 )
             ok, frame = self._enrollment_grabber.read()
             if not ok or frame is None:
-                pose_counts = {a: len(self._enrollment_samples[a]) for a in ENROLLMENT_ANGLES}
-                captured = [a for a in ENROLLMENT_ANGLES if pose_counts[a] > 0]
-                completed = [a for a in ENROLLMENT_ANGLES if pose_counts[a] >= SAMPLES_PER_POSE]
+                total = len(self._enrollment_vectors)
                 return {
                     "status": "camera_error",
                     "accepted": False,
                     "angle": angle,
                     "face_count": 0,
                     "message": "Camera frame not available yet — please wait a moment and retry.",
-                    "pose_samples": pose_counts[angle],
-                    "samples_per_pose": SAMPLES_PER_POSE,
-                    "total_captured": sum(pose_counts.values()),
-                    "total_required": len(ENROLLMENT_ANGLES) * SAMPLES_PER_POSE,
-                    "captured_angles": captured,
-                    "completed_angles": completed,
-                    "all_captured": len(completed) == len(ENROLLMENT_ANGLES),
+                    "total_captured": total,
+                    "total_required": ENROLLMENT_TARGET_SAMPLES,
+                    "all_captured": total >= ENROLLMENT_TARGET_SAMPLES,
+                    "captured_angles": list(self._enrollment_angle_tags),
                 }
 
         # Run full-resolution single-face validation & encoding outside _op_lock.
@@ -752,28 +728,24 @@ class FaceLockController:
                 )
             self._enrollment_live_face_count = result.face_count
             if result.accepted and result.encoding is not None:
-                bucket = self._enrollment_samples[angle]
-                if len(bucket) < SAMPLES_PER_POSE:
-                    bucket.append(result.encoding)
+                if len(self._enrollment_vectors) < ENROLLMENT_TARGET_SAMPLES:
+                    self._enrollment_vectors.append(result.encoding)
+                    self._enrollment_angle_tags.append(angle)
                 else:
-                    bucket[-1] = result.encoding
+                    self._enrollment_vectors[-1] = result.encoding
+                    self._enrollment_angle_tags[-1] = angle
 
-            pose_counts = {a: len(self._enrollment_samples[a]) for a in ENROLLMENT_ANGLES}
-            captured = [a for a in ENROLLMENT_ANGLES if pose_counts[a] > 0]
-            completed = [a for a in ENROLLMENT_ANGLES if pose_counts[a] >= SAMPLES_PER_POSE]
+            total = len(self._enrollment_vectors)
             return {
                 "status": result.status.value,
                 "accepted": result.accepted,
                 "angle": angle,
                 "face_count": result.face_count,
                 "message": result.message,
-                "pose_samples": pose_counts[angle],
-                "samples_per_pose": SAMPLES_PER_POSE,
-                "total_captured": sum(pose_counts.values()),
-                "total_required": len(ENROLLMENT_ANGLES) * SAMPLES_PER_POSE,
-                "captured_angles": captured,
-                "completed_angles": completed,
-                "all_captured": len(completed) == len(ENROLLMENT_ANGLES),
+                "total_captured": total,
+                "total_required": ENROLLMENT_TARGET_SAMPLES,
+                "all_captured": total >= ENROLLMENT_TARGET_SAMPLES,
+                "captured_angles": list(self._enrollment_angle_tags),
             }
 
     def complete_enrollment(self) -> dict[str, Any]:
@@ -781,21 +753,17 @@ class FaceLockController:
         with self._op_lock:
             if not self._enrolling:
                 raise ControllerError("No active enrollment session to complete.", status_code=409)
-            captured_vecs = [
-                vec
-                for angle in ENROLLMENT_ANGLES
-                for vec in self._enrollment_samples[angle]
-            ]
-            if not captured_vecs:
+            if not self._enrollment_vectors:
                 raise ControllerError(
-                    "Capture at least one valid face angle before saving.",
+                    "Capture at least one valid face sample before saving.",
                     status_code=400,
                 )
 
-            save_encodings(captured_vecs, path=self._encodings_path)
+            save_encodings(self._enrollment_vectors, path=self._encodings_path)
             self._close_enrollment_grabber_locked()
             self._enrolling = False
-            self._enrollment_samples = {angle: [] for angle in ENROLLMENT_ANGLES}
+            self._enrollment_vectors = []
+            self._enrollment_angle_tags = []
             count = self._reload_encodings_locked()
 
         self._record_event(
@@ -815,7 +783,8 @@ class FaceLockController:
         with self._op_lock:
             self._close_enrollment_grabber_locked()
             self._enrolling = False
-            self._enrollment_samples = {angle: [] for angle in ENROLLMENT_ANGLES}
+            self._enrollment_vectors = []
+            self._enrollment_angle_tags = []
         self._record_event("enrollment_cancelled", "Face enrollment cancelled.")
         self._notify_status_change()
         return {"cancelled": True, "status": self.get_status()}
@@ -826,7 +795,8 @@ class FaceLockController:
             self._stop_monitor_locked()
             self._close_enrollment_grabber_locked()
             self._enrolling = False
-            self._enrollment_samples = {angle: [] for angle in ENROLLMENT_ANGLES}
+            self._enrollment_vectors = []
+            self._enrollment_angle_tags = []
             try:
                 removed = delete_encodings(self._encodings_path)
             except (BiometricStorageError, OSError) as exc:

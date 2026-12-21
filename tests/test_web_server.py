@@ -525,26 +525,26 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     assert json.loads(body)["status"] == "multiple_faces"
     assert json.loads(body)["accepted"] is False
 
-    # Capture 2 samples for each of the 3 poses (6 encodings total).
+    # Capture 5 continuous samples (front, front, left, right, front).
     recognizer.face_mode = "single"
     last_payload: dict[str, Any] = {}
-    for angle in ("front", "left", "right"):
-        for sample_idx in (1, 2):
-            st, _, body = _raw_request(
-                port,
-                "POST",
-                "/api/enrollment/capture",
-                headers=_auth_headers(web_env),
-                body=json.dumps({"angle": angle}).encode(),
-            )
-            assert st == 200
-            last_payload = json.loads(body)
-            assert last_payload["status"] == "ok"
-            assert last_payload["accepted"] is True
-            assert last_payload["pose_samples"] == sample_idx
+    for idx, angle in enumerate(("front", "front", "left", "right", "front"), start=1):
+        st, _, body = _raw_request(
+            port,
+            "POST",
+            "/api/enrollment/capture",
+            headers=_auth_headers(web_env),
+            body=json.dumps({"angle": angle}).encode(),
+        )
+        assert st == 200
+        last_payload = json.loads(body)
+        assert last_payload["status"] == "ok"
+        assert last_payload["accepted"] is True
+        assert last_payload["total_captured"] == idx
+        assert last_payload["total_required"] == 5
 
     assert last_payload["all_captured"] is True
-    assert last_payload["total_captured"] == 6
+    assert last_payload["total_captured"] == 5
 
     # Complete enrollment -> atomic .npz save + immediate hot-reload.
     st, _, body = _raw_request(
@@ -553,9 +553,9 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     assert st == 200
     completed = json.loads(body)
     assert completed["saved"] is True
-    assert completed["encodings_count"] == 6
+    assert completed["encodings_count"] == 5
     assert enc_path.is_file()
-    assert load_encodings(enc_path, legacy_path=None).shape == (6, 128)
+    assert load_encodings(enc_path, legacy_path=None).shape == (5, 128)
 
     # Arm immediately without restarting!
     st, _, body = _raw_request(

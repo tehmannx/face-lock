@@ -8,305 +8,380 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand-group">
-        <div class="brand-mark" aria-hidden="true">FL</div>
-        <div>
-          <h1 class="brand-title">FaceLock</h1>
-          <p class="brand-sub">100% Local Webcam Guard · 127.0.0.1</p>
+  <div id="toast" class="toast hidden" role="alert" aria-live="polite"></div>
+
+  <!-- ================================================================ -->
+  <!-- PROGRESSIVE FIRST-RUN ONBOARDING (shown when !status.enrolled)   -->
+  <!-- ================================================================ -->
+  <div id="onboarding-view" class="onboarding-shell hidden">
+    <div class="onboarding-brand">
+      <div class="brand-mark" aria-hidden="true">FL</div>
+      <span class="onboarding-brand-name">FaceLock</span>
+    </div>
+
+    <div class="step-indicator" aria-label="Setup steps">
+      <div id="step-pill-1" class="step-pill active">
+        <span class="step-pill-num">1</span>
+        <span>Face Profile</span>
+      </div>
+      <span class="step-divider" aria-hidden="true">→</span>
+      <div id="step-pill-2" class="step-pill">
+        <span class="step-pill-num">2</span>
+        <span>Telegram Alerts <span class="step-opt">(Optional)</span></span>
+      </div>
+    </div>
+
+    <!-- Onboarding Step 1: Continuous 5-Sample Face Scan -->
+    <section id="onboard-step-1" class="setup-card" aria-labelledby="setup-heading">
+      <div class="setup-header">
+        <h1 id="setup-heading" class="setup-title">Set up FaceLock</h1>
+        <p class="setup-subtitle">100% local facial recognition. Nothing leaves your device.</p>
+      </div>
+
+      <div class="scan-prompt-area">
+        <p id="onboard-scan-prompt" class="scan-prompt-large" role="status" aria-live="polite">
+          Look straight at the camera
+        </p>
+        <span id="onboard-face-badge" class="face-badge badge-neutral">Connecting camera…</span>
+      </div>
+
+      <div id="onboard-preview-wrap" class="scan-preview-wrap">
+        <img id="onboard-preview-img" class="preview-img hidden" alt="Mirrored live face scan preview">
+        <div id="onboard-preview-placeholder" class="preview-placeholder">
+          <p>Opening webcam…</p>
         </div>
       </div>
 
-      <div class="topbar-controls">
-        <span id="status-pill" class="pill pill-disarmed" role="status" aria-live="polite">DISARMED</span>
-        <button id="enroll-badge-btn" class="badge-btn" type="button" title="Open Face Enrollment">
-          <span id="enroll-badge-dot" class="dot dot-warn"></span>
-          <span id="enroll-badge-text">Not Enrolled</span>
+      <div class="scan-progress-wrap">
+        <div class="scan-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="0" id="onboard-progress-track">
+          <div id="onboard-progress-fill" class="scan-progress-fill"></div>
+        </div>
+        <span id="onboard-progress-label" class="scan-progress-label tabular">0 / 5</span>
+      </div>
+
+      <button id="onboard-start-scan-btn" class="btn btn-primary btn-cta" type="button">
+        Start Face Scan
+      </button>
+    </section>
+
+    <!-- Onboarding Step 2: Optional Telegram Alerts -->
+    <section id="onboard-step-2" class="setup-card hidden" aria-labelledby="setup-tg-heading">
+      <div class="setup-header">
+        <span class="pill pill-armed">Face Profile Saved ✓</span>
+        <h1 id="setup-tg-heading" class="setup-title">Telegram Intruder Alerts</h1>
+        <p class="setup-subtitle">Optionally receive a photo on your phone right after FaceLock locks your screen.</p>
+      </div>
+
+      <div class="setup-tg-box">
+        <p class="step-help">
+          Message <strong>@BotFather</strong> on Telegram → <code>/newbot</code> to get a bot token,
+          send one message to your bot, then enter your Chat ID below.
+        </p>
+        <div class="field">
+          <label for="onboard-tg-token">Bot Token</label>
+          <input id="onboard-tg-token" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef...">
+        </div>
+        <div class="field">
+          <label for="onboard-tg-chat">Chat ID</label>
+          <input id="onboard-tg-chat" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+        </div>
+        <div class="btn-row">
+          <button id="onboard-tg-test-btn" class="btn btn-secondary btn-sm" type="button">Send Test Alert</button>
+          <span id="onboard-tg-feedback" class="feedback-text" aria-live="polite"></span>
+        </div>
+      </div>
+
+      <div class="setup-actions">
+        <button id="onboard-save-continue-btn" class="btn btn-primary btn-cta" type="button">
+          Save &amp; Open Dashboard
         </button>
+        <button id="onboard-skip-btn" class="btn btn-ghost btn-skip" type="button">
+          Skip for now
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <!-- ================================================================ -->
+  <!-- CALM 3-TAB MAIN DASHBOARD (shown when status.enrolled)           -->
+  <!-- ================================================================ -->
+  <div id="dashboard-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">FL</div>
+        <span class="brand-title">FaceLock</span>
+        <span id="status-pill" class="pill pill-disarmed" role="status" aria-live="polite">DISARMED</span>
+      </div>
+
+      <nav class="tab-bar" role="tablist" aria-label="Dashboard sections">
+        <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="guard">
+          Guard
+        </button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="snapshots">
+          Snapshots
+          <span id="snapshots-count-badge" class="tab-badge hidden tabular">0</span>
+        </button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="settings">
+          Settings
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
         <button id="arm-toggle-btn" class="btn btn-primary" type="button">Arm Guard</button>
       </div>
     </header>
 
-    <div id="toast" class="toast hidden" role="alert" aria-live="polite"></div>
-
-    <main class="dashboard-grid">
-      <!-- Live Monitor & Preview Card -->
-      <section class="card card-wide" aria-labelledby="monitor-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="monitor-heading" class="card-title">Live Monitor</h2>
-            <p id="active-mode-summary" class="card-subtitle">Mode: Intruder Guard · Camera idle</p>
+    <main class="main-content">
+      <!-- TAB 1: GUARD (Default — calm & focused) -->
+      <div id="tab-guard" class="tab-panel">
+        <section class="card" aria-labelledby="mode-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="mode-heading" class="card-title">Protection Mode</h2>
+              <p class="card-subtitle">Choose how FaceLock reacts to unrecognized faces or absence.</p>
+            </div>
           </div>
-          <div class="header-actions">
+
+          <div class="mode-grid" role="radiogroup" aria-label="Protection mode">
+            <button class="mode-card" type="button" data-mode="intruder_guard" aria-pressed="true">
+              <div class="mode-card-top">
+                <span class="mode-name">Intruder Guard</span>
+                <span class="mode-tag">Default</span>
+              </div>
+              <p class="mode-desc">Locks when an unrecognized face appears while you are away (respects owner grace).</p>
+            </button>
+
+            <button class="mode-card" type="button" data-mode="shoulder_surf" aria-pressed="false">
+              <div class="mode-card-top">
+                <span class="mode-name">Shoulder-Surf Shield</span>
+                <span class="mode-tag mode-tag-warn">Strict</span>
+              </div>
+              <p class="mode-desc">Locks immediately if any unrecognized face enters the frame — even while you are seated.</p>
+            </button>
+
+            <div class="mode-card mode-card-walkaway" data-mode="walk_away" role="button" tabindex="0" aria-pressed="false">
+              <div class="mode-card-top">
+                <span class="mode-name">Walk-Away Auto-Lock</span>
+                <span class="mode-tag">Auto</span>
+              </div>
+              <p class="mode-desc">Auto-locks after continuous absence and still blocks intruders immediately.</p>
+              <div id="walk-away-inline" class="inline-field hidden">
+                <label for="walk-away-input">Timeout (sec)</label>
+                <input id="walk-away-input" class="input-sm tabular" type="number" min="5" max="600" step="1" value="30">
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="monitor-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="monitor-heading" class="card-title">Live Monitor</h2>
+              <p id="active-mode-summary" class="card-subtitle">Mode: Intruder Guard · Camera idle</p>
+            </div>
             <button id="toggle-preview-btn" class="btn btn-ghost btn-sm" type="button">Hide Preview</button>
-            <button id="open-enroll-btn" class="btn btn-secondary btn-sm" type="button">Enroll Face</button>
           </div>
-        </div>
 
-        <div class="monitor-split">
-          <div class="preview-pane">
-            <div id="preview-frame-box" class="preview-box">
-              <img id="preview-img" class="preview-img hidden" alt="Live camera preview">
-              <div id="preview-placeholder" class="preview-placeholder">
-                <p id="preview-placeholder-text">Camera idle — arm protection or start enrollment to view preview.</p>
+          <div class="monitor-split">
+            <div class="preview-pane">
+              <div class="preview-box">
+                <img id="preview-img" class="preview-img hidden" alt="Live camera preview">
+                <div id="preview-placeholder" class="preview-placeholder">
+                  <p id="preview-placeholder-text">Camera idle — arm protection to start monitoring.</p>
+                </div>
+              </div>
+              <div class="monitor-metrics">
+                <div class="metric">
+                  <span class="metric-label">Camera</span>
+                  <span id="metric-camera" class="metric-value tabular">IDLE</span>
+                </div>
+                <div class="metric">
+                  <span class="metric-label">Streak</span>
+                  <span id="metric-streak" class="metric-value tabular">0 / 2</span>
+                </div>
+                <div class="metric">
+                  <span class="metric-label">Last Lock</span>
+                  <span id="metric-last-lock" class="metric-value tabular">None</span>
+                </div>
               </div>
             </div>
-            <div class="monitor-metrics">
-              <div class="metric">
-                <span class="metric-label">Camera</span>
-                <span id="metric-camera" class="metric-value tabular">Idle</span>
+
+            <div class="activity-pane">
+              <h3 class="section-label">Activity Feed</h3>
+              <ul id="activity-list" class="activity-list" aria-live="polite">
+                <li class="activity-empty">Waiting for events…</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 2: SNAPSHOTS -->
+      <div id="tab-snapshots" class="tab-panel hidden">
+        <section class="card" aria-labelledby="snapshots-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="snapshots-heading" class="card-title">Intruder Snapshots</h2>
+              <p class="card-subtitle">Stored locally in <code>~/.face_lock/snapshots/</code> (FIFO-bounded).</p>
+            </div>
+            <div class="header-actions">
+              <button id="refresh-snaps-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              <button id="clear-snaps-btn" class="btn btn-danger btn-sm" type="button">Clear All</button>
+            </div>
+          </div>
+
+          <div id="snapshots-grid" class="snapshots-grid">
+            <p class="empty-state">No intruder snapshots captured yet.</p>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 3: SETTINGS -->
+      <div id="tab-settings" class="tab-panel hidden">
+        <div class="settings-grid">
+          <section class="card" aria-labelledby="sensitivity-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="sensitivity-heading" class="card-title">Sensitivity &amp; Thresholds</h2>
+                <p class="card-subtitle">Lower tolerance is stricter; higher tolerance reduces false locks.</p>
               </div>
-              <div class="metric">
-                <span class="metric-label">Streak</span>
-                <span id="metric-streak" class="metric-value tabular">0 / 2</span>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-row">
+                <label for="tolerance-slider" class="field-label">Match Tolerance</label>
+                <span id="tolerance-badge" class="value-badge tabular">0.55 · Balanced</span>
               </div>
-              <div class="metric">
-                <span class="metric-label">Last Lock</span>
-                <span id="metric-last-lock" class="metric-value tabular">None</span>
+              <input id="tolerance-slider" class="slider" type="range" min="0.40" max="0.60" step="0.01" value="0.55">
+              <div class="slider-scale">
+                <span>0.40 Strict</span>
+                <span>0.50 Balanced</span>
+                <span>0.60 Lenient</span>
               </div>
             </div>
-          </div>
 
-          <div class="activity-pane">
-            <h3 class="section-label">Activity Feed</h3>
-            <ul id="activity-list" class="activity-list" aria-live="polite">
-              <li class="activity-empty">Waiting for events…</li>
-            </ul>
-          </div>
-        </div>
-      </section>
+            <details class="advanced-drawer">
+              <summary class="drawer-summary">Advanced Thresholds</summary>
+              <div class="advanced-grid">
+                <div class="field">
+                  <label for="streak-input">Intruder Streak (frames)</label>
+                  <input id="streak-input" class="input tabular" type="number" min="1" max="20" step="1" value="2">
+                </div>
+                <div class="field">
+                  <label for="surf-streak-input">Shoulder-Surf Streak</label>
+                  <input id="surf-streak-input" class="input tabular" type="number" min="1" max="10" step="1" value="1">
+                </div>
+                <div class="field">
+                  <label for="grace-input">Owner Grace (sec)</label>
+                  <input id="grace-input" class="input tabular" type="number" min="0" max="60" step="0.5" value="5.0">
+                </div>
+                <div class="field">
+                  <label for="cooldown-input">Lock Cooldown (sec)</label>
+                  <input id="cooldown-input" class="input tabular" type="number" min="0" max="300" step="1" value="15.0">
+                </div>
+              </div>
+            </details>
 
-      <!-- Mode Picker Card -->
-      <section class="card card-wide" aria-labelledby="mode-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="mode-heading" class="card-title">Protection Mode</h2>
-            <p class="card-subtitle">Choose how FaceLock responds to unrecognized faces or absence.</p>
-          </div>
-        </div>
-
-        <div class="mode-grid" role="radiogroup" aria-label="Protection mode">
-          <button class="mode-card" type="button" data-mode="intruder_guard" aria-pressed="true">
-            <div class="mode-card-top">
-              <span class="mode-name">Intruder Guard</span>
-              <span class="mode-tag">Default</span>
+            <div class="card-footer">
+              <button id="save-settings-btn" class="btn btn-primary" type="button">Save Settings</button>
             </div>
-            <p class="mode-desc">Locks when an unrecognized face appears while you are away (respects owner grace).</p>
-          </button>
+          </section>
 
-          <button class="mode-card" type="button" data-mode="shoulder_surf" aria-pressed="false">
-            <div class="mode-card-top">
-              <span class="mode-name">Shoulder-Surf Shield</span>
-              <span class="mode-tag mode-tag-warn">Strict</span>
+          <section class="card" aria-labelledby="telegram-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="telegram-heading" class="card-title">Telegram Intruder Alerts</h2>
+                <p class="card-subtitle">Optional phone photo alerts sent strictly after the screen locks.</p>
+              </div>
+              <span id="tg-status-pill" class="pill pill-muted">Off</span>
             </div>
-            <p class="mode-desc">Locks immediately if any unrecognized face enters the frame — even while you are seated.</p>
-          </button>
 
-          <div class="mode-card mode-card-walkaway" data-mode="walk_away" role="button" tabindex="0" aria-pressed="false">
-            <div class="mode-card-top">
-              <span class="mode-name">Walk-Away Auto-Lock</span>
-              <span class="mode-tag">Auto</span>
+            <div class="step-box">
+              <p class="step-title">Step 1 · Bot Credentials</p>
+              <p class="step-help">
+                Message <strong>@BotFather</strong> on Telegram → <code>/newbot</code>, send one message to your bot,
+                then enter your Bot Token and Chat ID.
+              </p>
+              <div class="field">
+                <label for="tg-token-input">Bot Token</label>
+                <input id="tg-token-input" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef...">
+              </div>
+              <div class="field">
+                <label for="tg-chat-input">Chat ID</label>
+                <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+              </div>
+              <div class="btn-row">
+                <button id="save-tg-btn" class="btn btn-secondary" type="button">Save Credentials</button>
+                <button id="clear-tg-btn" class="btn btn-ghost hidden" type="button">Clear Token</button>
+              </div>
             </div>
-            <p class="mode-desc">Auto-locks after continuous absence and still blocks intruders immediately.</p>
-            <div class="inline-field">
-              <label for="walk-away-input">Timeout (sec)</label>
-              <input id="walk-away-input" class="input-sm tabular" type="number" min="5" max="600" step="1" value="30">
+
+            <div class="step-box">
+              <p class="step-title">Step 2 · Verify Delivery</p>
+              <div class="btn-row">
+                <button id="test-tg-btn" class="btn btn-primary" type="button">Send Test Alert</button>
+                <span id="tg-test-feedback" class="feedback-text" aria-live="polite"></span>
+              </div>
             </div>
-          </div>
-        </div>
-      </section>
+          </section>
 
-      <!-- Sensitivity & Advanced Settings -->
-      <section class="card" aria-labelledby="sensitivity-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="sensitivity-heading" class="card-title">Sensitivity &amp; Tuning</h2>
-            <p class="card-subtitle">Lower tolerance is stricter; higher tolerance reduces false locks.</p>
-          </div>
-        </div>
-
-        <div class="slider-block">
-          <div class="slider-row">
-            <label for="tolerance-slider" class="field-label">Match Tolerance</label>
-            <span id="tolerance-badge" class="value-badge tabular">0.55 · Balanced</span>
-          </div>
-          <input id="tolerance-slider" class="slider" type="range" min="0.40" max="0.60" step="0.01" value="0.55">
-          <div class="slider-scale">
-            <span>0.40 Strict</span>
-            <span>0.50 Balanced</span>
-            <span>0.60 Lenient</span>
-          </div>
-        </div>
-
-        <details class="advanced-drawer">
-          <summary class="drawer-summary">Advanced Thresholds</summary>
-          <div class="advanced-grid">
-            <div class="field">
-              <label for="streak-input">Intruder Streak (frames)</label>
-              <input id="streak-input" class="input tabular" type="number" min="1" max="20" step="1" value="2">
+          <section class="card card-wide" aria-labelledby="profile-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="profile-heading" class="card-title">Face Profile</h2>
+                <p id="profile-summary" class="card-subtitle">Stored locally in <code>~/.face_lock/encodings.npz</code>.</p>
+              </div>
+              <span id="profile-count-pill" class="pill pill-armed tabular">Enrolled</span>
             </div>
-            <div class="field">
-              <label for="surf-streak-input">Shoulder-Surf Streak</label>
-              <input id="surf-streak-input" class="input tabular" type="number" min="1" max="10" step="1" value="1">
+
+            <div class="profile-actions">
+              <button id="open-reenroll-btn" class="btn btn-secondary" type="button">Re-enroll Face</button>
+              <button id="reset-face-btn" class="btn btn-danger" type="button">Reset Face Data</button>
             </div>
-            <div class="field">
-              <label for="grace-input">Owner Grace (sec)</label>
-              <input id="grace-input" class="input tabular" type="number" min="0" max="60" step="0.5" value="5.0">
-            </div>
-            <div class="field">
-              <label for="cooldown-input">Lock Cooldown (sec)</label>
-              <input id="cooldown-input" class="input tabular" type="number" min="0" max="300" step="1" value="15.0">
-            </div>
-          </div>
-        </details>
-
-        <div class="card-footer">
-          <button id="save-settings-btn" class="btn btn-primary" type="button">Save Settings</button>
+          </section>
         </div>
-      </section>
-
-      <!-- 2-Step Telegram Alert Setup Card -->
-      <section class="card" aria-labelledby="telegram-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="telegram-heading" class="card-title">Telegram Intruder Alerts</h2>
-            <p class="card-subtitle">Optional phone photo alerts sent strictly after the screen locks.</p>
-          </div>
-          <span id="tg-status-pill" class="pill pill-muted">Off</span>
-        </div>
-
-        <div class="step-box">
-          <p class="step-title">Step 1 · Create Bot &amp; Save Credentials</p>
-          <p class="step-help">
-            Message <strong>@BotFather</strong> on Telegram → <code>/newbot</code> to get a bot token,
-            send one message to your bot, then enter your Chat ID below.
-          </p>
-          <div class="field">
-            <label for="tg-token-input">Bot Token</label>
-            <input id="tg-token-input" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef...">
-          </div>
-          <div class="field">
-            <label for="tg-chat-input">Chat ID</label>
-            <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
-          </div>
-          <div class="btn-row">
-            <button id="save-tg-btn" class="btn btn-secondary" type="button">Save Credentials</button>
-            <button id="clear-tg-btn" class="btn btn-ghost hidden" type="button">Clear Token</button>
-          </div>
-        </div>
-
-        <div class="step-box">
-          <p class="step-title">Step 2 · Verify Delivery</p>
-          <div class="btn-row">
-            <button id="test-tg-btn" class="btn btn-primary" type="button">Send Test Alert</button>
-            <span id="tg-test-feedback" class="feedback-text" aria-live="polite"></span>
-          </div>
-        </div>
-      </section>
-
-      <!-- Recent Intruder Snapshots Card -->
-      <section class="card card-wide" aria-labelledby="snapshots-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="snapshots-heading" class="card-title">Recent Intruder Snapshots</h2>
-            <p class="card-subtitle">Stored locally in <code>~/.face_lock/snapshots/</code> (FIFO-bounded).</p>
-          </div>
-          <div class="header-actions">
-            <button id="refresh-snaps-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
-            <button id="clear-snaps-btn" class="btn btn-danger btn-sm" type="button">Clear All</button>
-          </div>
-        </div>
-
-        <div id="snapshots-grid" class="snapshots-grid">
-          <p class="empty-state">No intruder snapshots captured yet.</p>
-        </div>
-      </section>
+      </div>
     </main>
   </div>
 
-  <!-- Guided Hands-Free 3-Pose Face Enrollment Modal -->
-  <div id="enroll-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="enroll-modal-title">
+  <!-- ================================================================ -->
+  <!-- RE-ENROLLMENT MODAL (same 5-sample continuous face scan)         -->
+  <!-- ================================================================ -->
+  <div id="reenroll-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reenroll-title">
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h2 id="enroll-modal-title" class="card-title">Hands-Free Face Enrollment</h2>
-          <p class="card-subtitle">Mirrored live preview · Only 1 face allowed (bystanders blocked automatically).</p>
+          <h2 id="reenroll-title" class="card-title">Re-enroll Face Profile</h2>
+          <p class="card-subtitle">5-sample continuous scan · Only 1 face allowed in frame.</p>
         </div>
-        <button id="close-enroll-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+        <button id="close-reenroll-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
       </div>
 
-      <div id="enroll-face-banner" class="face-banner banner-neutral" role="status" aria-live="polite">
-        Starting camera…
+      <div class="scan-prompt-area">
+        <p id="modal-scan-prompt" class="scan-prompt-large" role="status" aria-live="polite">
+          Look straight at the camera
+        </p>
+        <span id="modal-face-badge" class="face-badge badge-neutral">Connecting camera…</span>
       </div>
 
-      <div class="enroll-progress-wrap">
-        <div class="enroll-progress-head">
-          <span id="enroll-progress-title">Enrollment Progress</span>
-          <span id="enroll-progress-label" class="tabular">0 / 6 samples</span>
-        </div>
-        <div class="enroll-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="6" aria-valuenow="0" id="enroll-progress-track">
-          <div id="enroll-progress-fill" class="enroll-progress-fill"></div>
+      <div id="modal-preview-wrap" class="scan-preview-wrap">
+        <img id="modal-preview-img" class="preview-img hidden" alt="Mirrored live face scan preview">
+        <div id="modal-preview-placeholder" class="preview-placeholder">
+          <p>Opening webcam…</p>
         </div>
       </div>
 
-      <div id="enroll-done-box" class="enroll-done-box hidden" role="status">
-        <p class="enroll-done-title">Face Profile Enrolled ✓</p>
-        <p id="enroll-done-sub" class="enroll-done-sub">Saved 6 face encodings and hot-reloaded — ready to arm immediately.</p>
-      </div>
-
-      <div class="enroll-body" id="enroll-body">
-        <div class="enroll-preview-wrap" id="enroll-preview-wrap">
-          <img id="enroll-preview-img" class="preview-img hidden" alt="Enrollment mirrored live preview">
-          <div id="enroll-preview-placeholder" class="preview-placeholder">
-            <p>Connecting to camera…</p>
-          </div>
+      <div class="scan-progress-wrap">
+        <div class="scan-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="0" id="modal-progress-track">
+          <div id="modal-progress-fill" class="scan-progress-fill"></div>
         </div>
-
-        <div class="enroll-steps">
-          <div class="enroll-step" data-angle="front">
-            <div class="enroll-step-info">
-              <span class="step-num">1</span>
-              <div>
-                <p class="enroll-step-title">Look Straight Ahead</p>
-                <p class="enroll-step-hint">Center your face in the frame</p>
-                <p class="enroll-step-state tabular" id="angle-state-front">0 / 2 captured</p>
-              </div>
-            </div>
-          </div>
-
-          <div class="enroll-step" data-angle="left">
-            <div class="enroll-step-info">
-              <span class="step-num">2</span>
-              <div>
-                <p class="enroll-step-title">Turn Slightly Left</p>
-                <p class="enroll-step-hint">~15°, keep both eyes visible</p>
-                <p class="enroll-step-state tabular" id="angle-state-left">0 / 2 captured</p>
-              </div>
-            </div>
-          </div>
-
-          <div class="enroll-step" data-angle="right">
-            <div class="enroll-step-info">
-              <span class="step-num">3</span>
-              <div>
-                <p class="enroll-step-title">Turn Slightly Right</p>
-                <p class="enroll-step-hint">~15°, keep both eyes visible</p>
-                <p class="enroll-step-state tabular" id="angle-state-right">0 / 2 captured</p>
-              </div>
-            </div>
-          </div>
-        </div>
+        <span id="modal-progress-label" class="scan-progress-label tabular">0 / 5</span>
       </div>
 
       <div class="modal-footer">
-        <button id="reset-face-btn" class="btn btn-danger btn-sm" type="button">Reset Face Data</button>
-        <div class="modal-footer-right">
-          <button id="cancel-enroll-btn" class="btn btn-ghost" type="button">Cancel</button>
-          <button id="start-autocapture-btn" class="btn btn-primary" type="button">Start Auto-Capture</button>
-          <button id="reenroll-btn" class="btn btn-secondary hidden" type="button">Re-enroll</button>
-          <button id="done-enroll-btn" class="btn btn-primary hidden" type="button">Done</button>
-        </div>
+        <button id="cancel-reenroll-btn" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="modal-start-scan-btn" class="btn btn-primary btn-cta-inline" type="button">Start Face Scan</button>
+        <button id="modal-done-btn" class="btn btn-primary hidden" type="button">Done</button>
       </div>
     </div>
   </div>
