@@ -16,6 +16,8 @@
   let enrollModalOpen = false;
   let capturedAngles = new Set();
   let toastTimer = null;
+  let statusInFlight = false;
+  let previewInFlight = false;
 
   // DOM refs
   const statusPill = document.getElementById("status-pill");
@@ -289,16 +291,22 @@
   }
 
   async function pollStatus() {
+    if (statusInFlight) {
+      return;
+    }
+    statusInFlight = true;
     try {
       const st = await apiRequest("GET", "/api/status");
       renderStatus(st);
     } catch (_err) {
       // Transient poll failure ignored; next tick retries.
+    } finally {
+      statusInFlight = false;
     }
   }
 
   async function pollPreview() {
-    if (document.hidden) {
+    if (previewInFlight || document.hidden) {
       return;
     }
     const targetImg = enrollModalOpen ? enrollPreviewImg : previewImg;
@@ -321,6 +329,7 @@
       return;
     }
 
+    previewInFlight = true;
     try {
       const resp = await fetch("/api/preview.jpg?t=" + Date.now(), {
         credentials: "same-origin",
@@ -342,6 +351,8 @@
       previewObjectUrl = url;
     } catch (_err) {
       // Ignore transient frame poll errors.
+    } finally {
+      previewInFlight = false;
     }
   }
 
@@ -603,7 +614,21 @@
     }
   });
 
-  // Initial load & polling loops
+  function scheduleStatusPoll() {
+    setTimeout(async function () {
+      await pollStatus();
+      scheduleStatusPoll();
+    }, 1500);
+  }
+
+  function schedulePreviewPoll() {
+    setTimeout(async function () {
+      await pollPreview();
+      schedulePreviewPoll();
+    }, 350);
+  }
+
+  // Initial load & self-scheduling polling loops (prevents overlapping request pileups)
   async function init() {
     try {
       const cfg = await apiRequest("GET", "/api/config");
@@ -615,8 +640,8 @@
     await refreshSnapshots();
     await pollPreview();
 
-    setInterval(pollStatus, 1500);
-    setInterval(pollPreview, 350);
+    scheduleStatusPoll();
+    schedulePreviewPoll();
     setInterval(refreshSnapshots, 15000);
   }
 

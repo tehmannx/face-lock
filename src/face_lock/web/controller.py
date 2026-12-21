@@ -44,7 +44,7 @@ from face_lock.monitor import (
     _FrameGrabber,
 )
 from face_lock.notifier import NotificationResult, TelegramNotifier
-from face_lock.recognizer import FaceEngineImportError, FaceRecognizer
+from face_lock.recognizer import DETECT_SCALE, FaceEngineImportError, FaceRecognizer
 from face_lock.snapshots import SnapshotStore
 from face_lock.state_machine import EngineState, GuardMode
 from face_lock.storage import (
@@ -89,6 +89,14 @@ def _encode_jpeg(frame: np.ndarray, *, quality: int = 80) -> bytes | None:
     if not ok:
         return None
     return encoded.tobytes()
+
+
+def _downscale_for_preview(frame: np.ndarray, scale: float = DETECT_SCALE) -> np.ndarray:
+    if scale >= 1.0:
+        return frame
+    import cv2
+
+    return cv2.resize(frame, (0, 0), fx=scale, fy=scale)
 
 
 class FaceLockController:
@@ -380,18 +388,33 @@ class FaceLockController:
                 ok, frame = grabber.read()
                 if not ok or frame is None:
                     return None
-                # Best-effort live face count for enrollment guidance banner.
-                try:
-                    rgb = np.ascontiguousarray(frame[:, :, 2::-1])
-                    locs = self._recognizer.detect_locations_rgb(rgb)
-                    self._enrollment_live_face_count = len(locs)
-                except Exception:
-                    pass
-                return _encode_jpeg(frame, quality=80)
+                enrolling_frame: np.ndarray | None = frame
+                engine: MonitorEngine | None = None
+            else:
+                enrolling_frame = None
+                engine = self._engine
 
-            engine = self._engine
-            if engine is None:
-                return None
+        if enrolling_frame is not None:
+            # Run downscaled live face count and JPEG encoding outside _op_lock so
+            # slow webcam frames never starve /api/status, capture, or cancel.
+            detected_count: int | None = None
+            try:
+                small = _downscale_for_preview(enrolling_frame, DETECT_SCALE)
+                rgb = np.ascontiguousarray(small[:, :, 2::-1])
+                locs = self._recognizer.detect_locations_rgb(rgb)
+                detected_count = len(locs)
+            except Exception:
+                pass
+
+            if detected_count is not None:
+                with self._op_lock:
+                    if self._enrolling:
+                        self._enrollment_live_face_count = detected_count
+
+            return _encode_jpeg(enrolling_frame, quality=80)
+
+        if engine is None:
+            return None
 
         return engine.get_latest_jpeg(quality=80)
 

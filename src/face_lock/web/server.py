@@ -20,6 +20,7 @@ import logging
 import secrets
 import urllib.parse
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -131,6 +132,11 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         self._write_security_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if int(status) >= 400:
+            # Close socket on error responses so any unread request body cannot
+            # desync HTTP/1.1 keep-alive framing on subsequent requests.
+            self.close_connection = True
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -163,8 +169,30 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _get_session_cookie(self) -> str:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return ""
+        jar: SimpleCookie = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = jar.get("facelock_session")
+        return morsel.value.strip() if morsel is not None else ""
+
     def _check_mutating_origin_and_csrf(self) -> bool:
-        """Enforce X-FaceLock-Token (constant-time) and same-origin Origin/Referer."""
+        """Enforce session cookie, X-FaceLock-Token (constant-time), and same-origin headers."""
+        session_cookie = self._get_session_cookie()
+        if not session_cookie or not hmac.compare_digest(
+            session_cookie, self.server.session_token
+        ):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden: missing or invalid session cookie."},
+            )
+            return False
+
         token = (self.headers.get("X-FaceLock-Token") or "").strip()
         if not token or not hmac.compare_digest(token, self.server.csrf_token):
             self._send_json(

@@ -177,6 +177,7 @@ def web_env(tmp_path: Path):
             "server": server,
             "port": server.bound_port,
             "csrf": server.csrf_token,
+            "session": server.session_token,
             "controller": controller,
             "recognizer": recognizer,
             "tg_requests": tg_requests,
@@ -189,11 +190,19 @@ def web_env(tmp_path: Path):
         controller.shutdown()
 
 
-def _auth_headers(port: int, csrf: str, *, json_ct: bool = True) -> dict[str, str]:
+def _auth_headers(
+    web_env: dict[str, Any],
+    *,
+    csrf: str | None = None,
+    session: str | None = None,
+    json_ct: bool = True,
+) -> dict[str, str]:
+    port = web_env["port"]
     headers = {
         "Host": f"127.0.0.1:{port}",
         "Origin": f"http://127.0.0.1:{port}",
-        "X-FaceLock-Token": csrf,
+        "X-FaceLock-Token": web_env["csrf"] if csrf is None else csrf,
+        "Cookie": f"facelock_session={web_env['session'] if session is None else session}",
     }
     if json_ct:
         headers["Content-Type"] = "application/json"
@@ -276,7 +285,7 @@ def test_dns_rebinding_and_csrf_origin_guards(web_env: dict[str, Any]) -> None:
         port,
         "POST",
         "/api/disarm",
-        headers=_auth_headers(port, "wrong-token"),
+        headers=_auth_headers(web_env, csrf="wrong-token"),
         body=b"{}",
     )
     assert st == 403
@@ -290,6 +299,7 @@ def test_dns_rebinding_and_csrf_origin_guards(web_env: dict[str, Any]) -> None:
             "Host": f"127.0.0.1:{port}",
             "Origin": "http://attacker.example",
             "X-FaceLock-Token": csrf,
+            "Cookie": f"facelock_session={web_env['session']}",
         },
     )
     assert st == 403
@@ -299,17 +309,20 @@ def test_dns_rebinding_and_csrf_origin_guards(web_env: dict[str, Any]) -> None:
         port,
         "POST",
         "/api/disarm",
-        headers={"Host": f"127.0.0.1:{port}", "X-FaceLock-Token": csrf},
+        headers={
+            "Host": f"127.0.0.1:{port}",
+            "X-FaceLock-Token": csrf,
+            "Cookie": f"facelock_session={web_env['session']}",
+        },
     )
     assert st == 403
 
 
 def test_body_size_cap_413_and_content_type_415(web_env: dict[str, Any]) -> None:
     port = web_env["port"]
-    csrf = web_env["csrf"]
 
     # Non-JSON Content-Type on POST /api/config -> 415.
-    headers = _auth_headers(port, csrf, json_ct=False)
+    headers = _auth_headers(web_env, json_ct=False)
     headers["Content-Type"] = "text/plain"
     st, _, _ = _raw_request(port, "POST", "/api/config", headers=headers, body=b'{"tolerance":0.5}')
     assert st == 415
@@ -317,7 +330,7 @@ def test_body_size_cap_413_and_content_type_415(web_env: dict[str, Any]) -> None
     # >64 KiB JSON payload -> 413.
     oversized = b'{"tg_chat_id":"' + (b"a" * (65 * 1024)) + b'"}'
     st, _, _ = _raw_request(
-        port, "POST", "/api/config", headers=_auth_headers(port, csrf), body=oversized
+        port, "POST", "/api/config", headers=_auth_headers(web_env), body=oversized
     )
     assert st == 413
 
@@ -326,7 +339,6 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
     web_env: dict[str, Any],
 ) -> None:
     port = web_env["port"]
-    csrf = web_env["csrf"]
     secret_token = "123456789:AAH_SuperSecretToken_9999"
 
     # Save token + chat id.
@@ -334,7 +346,7 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
         port,
         "POST",
         "/api/config",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"tg_token": secret_token, "tg_chat_id": "424242"}).encode(),
     )
     assert st == 200
@@ -355,7 +367,7 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
         port,
         "POST",
         "/api/config",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"tolerance": 0.50, "tg_token": ""}).encode(),
     )
     assert st == 200
@@ -366,7 +378,7 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
 
     # Telegram test endpoint works with saved token.
     st, _, body = _raw_request(
-        port, "POST", "/api/telegram/test", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/telegram/test", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     assert json.loads(body)["sent"] is True
@@ -377,7 +389,7 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
         port,
         "POST",
         "/api/config",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"clear_tg_token": True}).encode(),
     )
     assert st == 200
@@ -390,7 +402,7 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
         port,
         "POST",
         "/api/config",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"tolerance": 0.0}).encode(),
     )
     assert st == 400
@@ -398,7 +410,6 @@ def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
 
 def test_snapshot_path_traversal_and_crud(web_env: dict[str, Any]) -> None:
     port = web_env["port"]
-    csrf = web_env["csrf"]
     snaps_dir: Path = web_env["tmp_path"] / "snapshots"
     snaps_dir.mkdir(parents=True, exist_ok=True)
 
@@ -450,7 +461,7 @@ def test_snapshot_path_traversal_and_crud(web_env: dict[str, Any]) -> None:
 
     # DELETE /api/snapshots clears snapshots.
     st, _, body = _raw_request(
-        port, "DELETE", "/api/snapshots", headers=_auth_headers(port, csrf, json_ct=False)
+        port, "DELETE", "/api/snapshots", headers=_auth_headers(web_env, json_ct=False)
     )
     assert st == 200
     assert json.loads(body)["deleted"] == 1
@@ -460,7 +471,6 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     web_env: dict[str, Any],
 ) -> None:
     port = web_env["port"]
-    csrf = web_env["csrf"]
     recognizer: _FakeRecognizer = web_env["recognizer"]
     enc_path: Path = web_env["tmp_path"] / "encodings.npz"
 
@@ -470,13 +480,13 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
 
     # Cannot arm before enrollment.
     st, _, _ = _raw_request(
-        port, "POST", "/api/arm", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/arm", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 400
 
     # Start guided 3-angle enrollment.
     st, _, body = _raw_request(
-        port, "POST", "/api/enrollment/start", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     assert json.loads(body)["active"] is True
@@ -495,7 +505,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
         port,
         "POST",
         "/api/enrollment/capture",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"angle": "front"}).encode(),
     )
     assert st == 200
@@ -507,7 +517,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
         port,
         "POST",
         "/api/enrollment/capture",
-        headers=_auth_headers(port, csrf),
+        headers=_auth_headers(web_env),
         body=json.dumps({"angle": "front"}).encode(),
     )
     assert st == 200
@@ -521,7 +531,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
             port,
             "POST",
             "/api/enrollment/capture",
-            headers=_auth_headers(port, csrf),
+            headers=_auth_headers(web_env),
             body=json.dumps({"angle": angle}).encode(),
         )
         assert st == 200
@@ -531,7 +541,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
 
     # Complete enrollment -> atomic .npz save + immediate hot-reload.
     st, _, body = _raw_request(
-        port, "POST", "/api/enrollment/complete", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/enrollment/complete", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     completed = json.loads(body)
@@ -542,7 +552,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
 
     # Arm immediately without restarting!
     st, _, body = _raw_request(
-        port, "POST", "/api/arm", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/arm", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     assert json.loads(body)["armed"] is True
@@ -551,20 +561,142 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     # camera must never be double-opened!
     time.sleep(0.05)
     st, _, _ = _raw_request(
-        port, "POST", "/api/enrollment/start", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     assert _FakeCamera.max_concurrent_opens == 1
 
     # Cancel enrollment and verify DELETE /api/enrollment wipes .npz.
     st, _, _ = _raw_request(
-        port, "POST", "/api/enrollment/cancel", headers=_auth_headers(port, csrf), body=b"{}"
+        port, "POST", "/api/enrollment/cancel", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
 
     st, _, body = _raw_request(
-        port, "DELETE", "/api/enrollment", headers=_auth_headers(port, csrf, json_ct=False)
+        port, "DELETE", "/api/enrollment", headers=_auth_headers(web_env, json_ct=False)
     )
     assert st == 200
     assert json.loads(body)["deleted"] is True
     assert not enc_path.exists()
+
+
+def test_enrollment_preview_does_not_hold_op_lock_during_detection(
+    web_env: dict[str, Any],
+) -> None:
+    """PR #4 P1: slow preview face detection must not starve /api/status or cancel."""
+    port = web_env["port"]
+    recognizer: _FakeRecognizer = web_env["recognizer"]
+
+    st, _, _ = _raw_request(
+        port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+
+    entered_detect = threading.Event()
+    release_detect = threading.Event()
+    seen_shapes: list[tuple[int, ...]] = []
+    orig_detect = recognizer.detect_locations_rgb
+
+    def slow_detect(rgb_frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+        seen_shapes.append(rgb_frame.shape)
+        entered_detect.set()
+        release_detect.wait(timeout=5.0)
+        return orig_detect(rgb_frame)
+
+    recognizer.detect_locations_rgb = slow_detect  # type: ignore[method-assign]
+
+    preview_result: list[int] = []
+
+    def fetch_preview() -> None:
+        code, _, _ = _raw_request(
+            port, "GET", "/api/preview.jpg", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        preview_result.append(code)
+
+    t = threading.Thread(target=fetch_preview, daemon=True)
+    t.start()
+    try:
+        assert entered_detect.wait(timeout=3.0)
+        # Frame was downscaled by DETECT_SCALE (64x64 -> 32x32) for snappy live preview.
+        assert seen_shapes and seen_shapes[0][:2] == (32, 32)
+
+        # /api/status and /api/enrollment/cancel MUST complete immediately while
+        # slow_detect is blocked, proving _op_lock is NOT held during detection.
+        st_status, _, _ = _raw_request(
+            port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st_status == 200
+
+        st_cancel, _, _ = _raw_request(
+            port, "POST", "/api/enrollment/cancel", headers=_auth_headers(web_env), body=b"{}"
+        )
+        assert st_cancel == 200
+    finally:
+        release_detect.set()
+        t.join(timeout=3.0)
+
+    assert preview_result == [200]
+
+
+def test_error_responses_close_connection_to_prevent_keepalive_desync(
+    web_env: dict[str, Any],
+) -> None:
+    """PR #4 P2: early-rejected 403/413/415 responses must send Connection: close."""
+    port = web_env["port"]
+
+    # 403 with request body (bad CSRF token) -> Connection: close
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/config",
+        headers=_auth_headers(web_env, csrf="invalid"),
+        body=b'{"tolerance":0.5}',
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 415 with request body -> Connection: close
+    bad_ct_headers = _auth_headers(web_env, json_ct=False)
+    bad_ct_headers["Content-Type"] = "text/plain"
+    st, hdrs, _ = _raw_request(
+        port, "POST", "/api/config", headers=bad_ct_headers, body=b'{"tolerance":0.5}'
+    )
+    assert st == 415
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 413 with oversized request body -> Connection: close
+    oversized = b'{"tg_chat_id":"' + (b"x" * (65 * 1024)) + b'"}'
+    st, hdrs, _ = _raw_request(
+        port, "POST", "/api/config", headers=_auth_headers(web_env), body=oversized
+    )
+    assert st == 413
+    assert hdrs.get("connection", "").lower() == "close"
+
+
+def test_mutating_routes_enforce_session_cookie_alongside_csrf(
+    web_env: dict[str, Any],
+) -> None:
+    """PR #4 P3: mutating routes require both valid facelock_session cookie and CSRF token."""
+    port = web_env["port"]
+
+    # Valid CSRF + Origin, missing Cookie -> 403.
+    no_cookie_headers = _auth_headers(web_env)
+    del no_cookie_headers["Cookie"]
+    st, _, _ = _raw_request(port, "POST", "/api/disarm", headers=no_cookie_headers, body=b"{}")
+    assert st == 403
+
+    # Valid CSRF + Origin, wrong session cookie -> 403.
+    st, _, _ = _raw_request(
+        port,
+        "POST",
+        "/api/disarm",
+        headers=_auth_headers(web_env, session="wrong-session-token"),
+        body=b"{}",
+    )
+    assert st == 403
+
+    # Both valid session cookie and valid CSRF token -> 200.
+    st, _, _ = _raw_request(
+        port, "POST", "/api/disarm", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
