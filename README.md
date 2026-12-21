@@ -1,36 +1,35 @@
-# FaceGuard
+# FaceLock (formerly FaceGuard)
 
-Local, free, camera-based screen locker CLI for macOS. Locks your screen when an unrecognized face appears — face detection and recognition run 100% locally with no cloud or subscription.
+Local, free, privacy-first webcam screen locker CLI for Windows, Linux, and macOS. Locks your screen when an unrecognized face appears (or when you walk away) — face detection and recognition run 100% locally with no cloud or subscription.
 
 ## Requirements
 
-- macOS (CLI only; tested on Ventura+)
-- Python 3.9+
+- Windows, Linux, or macOS
+- Python 3.10–3.12 (`>=3.10,<3.13`, matching pre-compiled `dlib-bin` wheel coverage)
 - A webcam (built-in or USB)
-- Homebrew & `cmake` (installed automatically by `install.sh` to compile `dlib`)
 
 ## Quick Start
 
-```bash
-# 1. Install dependencies (takes a few minutes — dlib compiles from source)
-bash install.sh
-
-# 2. Enroll your face
-python3 faceguard.py --enroll
-
-# 3. Start monitoring
-python3 faceguard.py
-```
-
-If `python3` is Homebrew's Python, pip refuses to install system-wide (`externally-managed-environment`). Use a virtual environment instead, and activate it before running `faceguard.py`:
+Install from source using pre-compiled `dlib-bin` wheels (zero C++ / CMake compilation required on Windows, Linux, and macOS):
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-bash install.sh
+source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
+
+# 1. Install binary-safe dependencies (dlib-bin, face-recognition-models, setuptools<81, opencv-python, numpy, Pillow)
+pip install -e .
+
+# 2. Install face_recognition without transitive deps so pip does not compile source-only dlib
+pip install --no-deps face_recognition
+
+# 3. Enroll your face (strict single-face capture)
+face-lock --enroll          # or: python3 faceguard.py --enroll
+
+# 4. Start monitoring
+face-lock                   # or: python3 faceguard.py
 ```
 
-During enrollment, make sure only your face is in frame, look at the camera, and press **Space** to capture from several angles (6–10 shots recommended). Press **Q** when done.
+During enrollment, make sure **only your face** is in frame (frames with 0 or >1 faces are rejected so bystanders cannot be enrolled), look at the camera, and press **Space** to capture from several angles (6–10 shots recommended). Press **Q** when done.
 
 While monitoring, press **Q** in the preview window or **Ctrl+C** in the terminal to stop.
 
@@ -38,13 +37,16 @@ While monitoring, press **Q** in the preview window or **Ctrl+C** in the termina
 
 | Flag | Default | Description |
 |---|---|---|
-| `--enroll` | — | Enroll or re-enroll your face (overwrites saved encodings) |
-| `--reset` | — | Delete saved face data (`~/.faceguard_encodings.pkl`) and exit |
+| `--mode MODE` | `intruder_guard` | Protection mode: `intruder_guard`, `shoulder_surf`, or `walk_away` |
+| `--walk-away-seconds FLOAT` | `30.0` | Seconds of owner absence before auto-lock in `walk_away` mode |
+| `--enroll` | — | Enroll or re-enroll your face (strict single-face validation; saves `.npz`) |
+| `--reset` | — | Delete saved face data (`~/.face_lock/encodings.npz`) and exit |
 | `--tolerance FLOAT` | `0.55` | Match strictness — lower is stricter |
 | `--interval FLOAT` | `0.2` | Seconds between recognition checks while idle (skipped while a streak is building) |
-| `--streak INT` | `2` | Consecutive unknown-face frames before locking |
-| `--owner-grace FLOAT` | `5.0` | Seconds after last owner sighting during which locking is suppressed |
+| `--streak INT` | `2` (`1` in `shoulder_surf`) | Consecutive unknown-face frames before locking |
+| `--owner-grace FLOAT` | `5.0` | Seconds after last owner sighting during which intruder locking is suppressed |
 | `--no-preview` | off | Run silently without the camera preview window |
+| `--test-telegram` | — | Send a test Telegram message to verify credentials and exit |
 
 ## Telegram Alerts
 
@@ -63,25 +65,29 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
    FACEGUARD_TG_CHAT_ID="123456789"
    ```
 
-`.env` is loaded automatically from the repository directory on startup (without overriding existing environment variables). It is listed in `.gitignore` and will never be committed. Alerts are sent **after** the screen locks so network latency never delays locking.
+`.env` is loaded automatically on startup from the project directory first, then `~/.face_lock/.env` (without overriding existing environment variables). For security, only `FACEGUARD_TG_TOKEN` and `FACEGUARD_TG_CHAT_ID` are read from `.env`. It is listed in `.gitignore` and will never be committed. Alerts are sent **after** the screen locks so network latency never delays locking.
 
 ## How It Works
 
 1. A background thread continuously drains the camera so each check evaluates the freshest frame, sleeping `--interval` seconds (`0.2`s default) when idle and running without delay while an unknown-face streak is building.
-2. Each frame is downscaled (`0.5×`) for local HOG face detection, and detected faces are compared against your enrolled encodings using `--tolerance` (`0.55` default).
-3. If an **unknown** face is seen while you are **not** present (and outside your `--owner-grace` window) for `--streak` consecutive frames (`2` default), FaceGuard re-checks the candidate frame at **full resolution** to avoid false locks from partial detections.
-4. If the face is still unrecognized at full resolution, FaceGuard saves a raw JPEG snapshot to `~/.faceguard_snapshots/intruder_YYYYMMDD_HHMMSS.jpg`, **locks the screen**, and then sends the optional Telegram alert.
-5. After locking, `needs_recovery` triggers `_wait_for_unlock()` (waiting until the screen is unlocked and the camera is readable again) followed by `os.execv(...)`, which restarts the process with the same options and fresh in-memory session state (so `LOCK_COOLDOWN` does not persist across post-lock restarts).
-6. If you are present alongside a guest, locking is suppressed — even if detection momentarily misses your face, locking stays suppressed for `--owner-grace` seconds (`5.0`s default) after your last sighting.
-7. **No-face frames do not lock:** If no face is visible (for example, walking away or covering the camera), the unknown-face streak resets to `0` and the screen is not locked.
+2. Each frame is downscaled (`0.5×`) for local HOG face detection, and detected faces are compared against your enrolled `.npz` encodings using `--tolerance` (`0.55` default).
+3. **Three protection modes:**
+   - **`intruder_guard` (default):** Locks after `--streak` consecutive unknown-face frames while you are absent and outside `--owner-grace` (`5.0`s). No-face frames reset the streak and do not lock.
+   - **`shoulder_surf`:** Locks immediately on any unrecognized face even while you are present (bypassing `--owner-grace`).
+   - **`walk_away`:** Locks after you have been continuously absent for `--walk-away-seconds` (`30.0`s default) without saving a snapshot or sending an alert; if an unknown face appears while you are absent, triggers an intruder lock with snapshot and alert.
+4. For intruder and shoulder-surf triggers, FaceLock re-checks the candidate frame at **full resolution** to avoid false locks from partial detections, saves a raw `0o600` JPEG snapshot to `~/.face_lock/snapshots/` (FIFO-bounded to 50 snapshots), **locks the screen first**, and sends the optional Telegram alert afterward (with bot tokens redacted from all errors/logs).
+5. After locking, the camera is cleanly paused while waiting for screen unlock and reopened automatically on resume in the same process (no `os.execv` self-replacement).
 
 ## File Locations
 
 | Path | Contents |
 |---|---|
-| `~/.faceguard_encodings.pkl` | Your enrolled face encodings (deleted by `--reset`) |
-| `~/.faceguard_snapshots/` | Intruder JPEGs (`intruder_YYYYMMDD_HHMMSS.jpg`) |
-| `.env` | Optional Telegram credentials in the repo directory (gitignored) |
+| `~/.face_lock/encodings.npz` | Your enrolled face encodings (NumPy `.npz`, `allow_pickle=False`, `0o600` POSIX perms; deleted by `--reset`) |
+| `~/.face_lock/config.json` | Persisted application settings (`0o600` POSIX perms; `FACEGUARD_TG_*` env vars override JSON Telegram fields) |
+| `~/.face_lock/snapshots/` | Bounded intruder JPEGs (`intruder_YYYYMMDD_HHMMSS_ffffff.jpg`, `0o600` POSIX perms, max 50 FIFO) |
+| `.env` / `~/.face_lock/.env` | Optional Telegram credentials (allowlisted to `FACEGUARD_TG_TOKEN` & `FACEGUARD_TG_CHAT_ID`; repo `.env` checked first, then `~/.face_lock/.env`) |
+
+> **Migrating from `v0.1`:** Legacy `~/.faceguard_encodings.pkl` files are never auto-loaded for security reasons. Run `face-lock --enroll` to generate `~/.face_lock/encodings.npz`.
 
 ## Troubleshooting
 
@@ -89,7 +95,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
 
 **Too many false locks** — increase `--tolerance` (e.g. `0.6`), `--streak` (e.g. `5`), or `--owner-grace` (e.g. `8.0`). Re-enrolling in the same lighting conditions as your workspace also helps.
 
-**Screen doesn't lock** — FaceGuard tries three macOS methods in order (`CGSession` → AppleScript `Cmd+Ctrl+Q` → `pmset sleepnow`). The AppleScript method requires Accessibility permission (System Settings → Privacy & Security → Accessibility), and `pmset sleepnow` only locks if macOS is set to require a password after sleep or screen saver.
+**Screen doesn't lock** — FaceLock uses native `LockWorkStation()` on Windows, tries `loginctl lock-session` → `xdg-screensaver lock` → `gnome-screensaver-command -l` on Linux, and tries `CGSession` → AppleScript `Cmd+Ctrl+Q` → `pmset sleepnow` on macOS. On macOS, the AppleScript method requires Accessibility permission (System Settings → Privacy & Security → Accessibility), and `pmset sleepnow` only locks if macOS is set to require a password after sleep or screen saver.
 
 ## License
 

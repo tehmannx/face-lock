@@ -1,0 +1,268 @@
+"""dlib / face_recognition wrapper with explicit model checks and full-res confirmation."""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+# Resize factor before HOG face detection — 4x faster than full res.
+# Do not lower: at 0.33 a partially occluded face (e.g. hand over mouth) yields
+# a partial detection box, and encoding that strip scores the owner as unknown
+# (measured 0.72 vs 0.37 at full res).
+DETECT_SCALE: float = 0.5
+
+FaceBox = tuple[int, int, int, int]
+
+
+class FaceEngineImportError(RuntimeError):
+    """Raised when dlib / face_recognition_models / face_recognition cannot be imported."""
+
+
+def load_face_recognition_module() -> Any:
+    """Import ``face_recognition`` safely, checking ``face_recognition_models`` first.
+
+    ``face_recognition`` catches missing ``face_recognition_models`` at import time
+    and calls ``quit()`` (exiting with status code 0!). Checking
+    ``face_recognition_models`` and ``dlib`` explicitly before importing
+    ``face_recognition`` guarantees missing models or ``pkg_resources`` fail loudly.
+    """
+    try:
+        importlib.import_module("face_recognition_models")
+    except Exception as exc:
+        raise FaceEngineImportError(
+            "Failed to import `face_recognition_models` (required by `face_recognition`). "
+            "Ensure `face-recognition-models` and `setuptools<81` (for `pkg_resources`) "
+            f"are installed. Original error: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    try:
+        importlib.import_module("dlib")
+    except Exception as exc:
+        raise FaceEngineImportError(
+            "Failed to import `dlib`. Install pre-compiled binary wheels with "
+            f"`pip install dlib-bin`. Original error: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    try:
+        return importlib.import_module("face_recognition")
+    except Exception as exc:
+        raise FaceEngineImportError(
+            "Failed to import `face_recognition`. Install it without pulling the source-only "
+            "`dlib` sdist via `pip install --no-deps face_recognition`. "
+            f"Original error: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+@dataclass(frozen=True)
+class FaceDetection:
+    """Single detected face in original (unscaled) frame coordinates."""
+
+    location: FaceBox  # (top, right, bottom, left)
+    is_known: bool
+    min_distance: float
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    """Recognition summary for one camera frame."""
+
+    detections: tuple[FaceDetection, ...]
+    owner_present: bool
+    unknown_present: bool
+    face_count: int
+
+
+def _bgr_to_rgb(frame_bgr: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(frame_bgr[:, :, 2::-1])
+
+
+def _resize_frame(frame_bgr: np.ndarray, scale: float) -> np.ndarray:
+    if scale == 1.0:
+        return frame_bgr
+    import cv2
+
+    return cv2.resize(frame_bgr, (0, 0), fx=scale, fy=scale)
+
+
+class FaceRecognizer:
+    """Wraps ``face_recognition`` (dlib HOG + 128-d ResNet embeddings)."""
+
+    def __init__(
+        self,
+        *,
+        backend: Any = None,
+        detect_scale: float = DETECT_SCALE,
+        model: str = "hog",
+    ) -> None:
+        if detect_scale <= 0 or detect_scale > 1.0:
+            raise ValueError(f"detect_scale must be in (0, 1.0], got {detect_scale!r}")
+        self._backend = backend
+        self._detect_scale = detect_scale
+        self._model = model
+
+    @property
+    def detect_scale(self) -> float:
+        return self._detect_scale
+
+    def ensure_ready(self) -> Any:
+        """Load and cache the ``face_recognition`` backend module."""
+        if self._backend is None:
+            self._backend = load_face_recognition_module()
+        return self._backend
+
+    def detect_locations_rgb(self, rgb_frame: np.ndarray) -> list[FaceBox]:
+        """Detect face bounding boxes ``(top, right, bottom, left)`` on an RGB frame."""
+        backend = self.ensure_ready()
+        raw = backend.face_locations(rgb_frame, model=self._model)
+        return [(int(t), int(r), int(b), int(left)) for t, r, b, left in raw]
+
+    def encode_faces_rgb(
+        self,
+        rgb_frame: np.ndarray,
+        locations: Sequence[FaceBox],
+    ) -> list[np.ndarray]:
+        """Compute 128-d embeddings for detected face bounding boxes on an RGB frame."""
+        backend = self.ensure_ready()
+        return [
+            np.asarray(enc, dtype=np.float64)
+            for enc in backend.face_encodings(rgb_frame, locations)
+        ]
+
+    def analyze_frame(
+        self,
+        frame_bgr: np.ndarray,
+        known_encodings: np.ndarray,
+        tolerance: float,
+    ) -> AnalysisResult:
+        """Downscale ``frame_bgr`` by ``detect_scale`` and classify every detected face."""
+        backend = self.ensure_ready()
+        small = _resize_frame(frame_bgr, self._detect_scale)
+        rgb = _bgr_to_rgb(small)
+        locations = self.detect_locations_rgb(rgb)
+        if not locations:
+            return AnalysisResult(
+                detections=(),
+                owner_present=False,
+                unknown_present=False,
+                face_count=0,
+            )
+
+        encodings = self.encode_faces_rgb(rgb, locations)
+        detections: list[FaceDetection] = []
+        owner_present = False
+        unknown_present = False
+
+        inv_scale = 1.0 / self._detect_scale
+        for enc, loc in zip(encodings, locations, strict=False):
+            distances = np.asarray(backend.face_distance(known_encodings, enc), dtype=np.float64)
+            min_dist = float(distances.min()) if distances.size else float("inf")
+            matches = backend.compare_faces(known_encodings, enc, tolerance=tolerance)
+            is_known = bool(any(matches))
+
+            top, right, bottom, left = loc
+            full_loc: FaceBox = (
+                int(top * inv_scale),
+                int(right * inv_scale),
+                int(bottom * inv_scale),
+                int(left * inv_scale),
+            )
+            detections.append(
+                FaceDetection(location=full_loc, is_known=is_known, min_distance=min_dist)
+            )
+            if is_known:
+                owner_present = True
+            else:
+                unknown_present = True
+
+        return AnalysisResult(
+            detections=tuple(detections),
+            owner_present=owner_present,
+            unknown_present=unknown_present,
+            face_count=len(detections),
+        )
+
+    def confirm_full_res(
+        self,
+        frame_bgr: np.ndarray,
+        known_encodings: np.ndarray,
+        tolerance: float,
+        *,
+        require_no_owner: bool = True,
+    ) -> tuple[bool, bool]:
+        """Re-check a lock candidate at full resolution.
+
+        Returns ``(still_unknown, owner_recognized)`` so callers only extend
+        ``owner_grace`` when the owner was genuinely recognized at full resolution
+        (never on a phantom no-face frame).
+        """
+        backend = self.ensure_ready()
+        rgb = _bgr_to_rgb(frame_bgr)
+        locations = self.detect_locations_rgb(rgb)
+        if not locations:
+            return False, False
+
+        encodings = self.encode_faces_rgb(rgb, locations)
+        if not encodings:
+            return False, False
+
+        any_owner = False
+        any_unknown = False
+        for enc in encodings:
+            distances = np.asarray(backend.face_distance(known_encodings, enc), dtype=np.float64)
+            min_dist = float(distances.min()) if distances.size else float("inf")
+            if min_dist < tolerance:
+                any_owner = True
+            else:
+                any_unknown = True
+
+        if require_no_owner:
+            return (not any_owner) and any_unknown, any_owner
+        return any_unknown, any_owner
+
+    def still_unknown_at_full_res(
+        self,
+        frame_bgr: np.ndarray,
+        known_encodings: np.ndarray,
+        tolerance: float,
+        *,
+        require_no_owner: bool = True,
+    ) -> bool:
+        """Re-check a lock candidate on the full-resolution frame to prevent false locks.
+
+        When ``require_no_owner=True`` (Intruder Guard / Walk-Away intruder), returns
+        True only if at least one face is resolvable at full resolution AND none of
+        the detected faces match the enrolled owner (``distance < tolerance``).
+
+        When ``require_no_owner=False`` (Shoulder-Surf Shield), returns True if at
+        least one detected face at full resolution is unrecognized even when the owner
+        is also present in frame.
+        """
+        still_unknown, _ = self.confirm_full_res(
+            frame_bgr,
+            known_encodings,
+            tolerance,
+            require_no_owner=require_no_owner,
+        )
+        return still_unknown
+
+
+def _still_unknown_at_full_res(
+    frame_bgr: np.ndarray,
+    known_encodings: np.ndarray,
+    tolerance: float,
+    *,
+    recognizer: FaceRecognizer | None = None,
+    require_no_owner: bool = True,
+) -> bool:
+    """Module-level full-resolution confirmation helper mirroring original ``faceguard.py``."""
+    active = recognizer if recognizer is not None else FaceRecognizer()
+    return active.still_unknown_at_full_res(
+        frame_bgr,
+        known_encodings,
+        tolerance,
+        require_no_owner=require_no_owner,
+    )

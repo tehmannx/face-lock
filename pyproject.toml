@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=68,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "face-lock"
+version = "0.2.0"
+description = "Local, privacy-first webcam screen locker with optional Telegram intruder alerts."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10,<3.13"
+authors = [
+    { name = "Thomas Ehmann" },
+]
+keywords = ["security", "screen-lock", "face-recognition", "webcam", "privacy"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
+
+# NOTE ON face_recognition / dlib-bin:
+# `face_recognition` declares `dlib>=19.7` in its PyPI metadata, which pulls the
+# source-only `dlib` sdist and triggers CMake/C++ compilation (failing on Windows
+# without Visual Studio Build Tools). Meanwhile `dlib-bin` ships pre-compiled
+# binary wheels for Python 3.10-3.12 across Windows, Linux, and macOS (providing
+# the `dlib` import module under the `dlib-bin` distribution name).
+#
+# Therefore, install the binary-safe dependency stack first, then install
+# `face_recognition` without transitive deps so pip does not compile `dlib`:
+#
+#   pip install -e .
+#   pip install --no-deps face_recognition
+#
+# `setuptools<81` is required so `pkg_resources` remains available for
+# `face_recognition_models` on Python 3.12+ virtual environments.
+dependencies = [
+    "dlib-bin>=19.24.6",
+    "face-recognition-models>=0.3.0",
+    "setuptools<81",
+    "opencv-python>=4.8",
+    "numpy>=1.24",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+face-lock = "face_lock.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
