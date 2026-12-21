@@ -18,6 +18,7 @@ import numpy as np
 DETECT_SCALE: float = 0.5
 
 FaceBox = tuple[int, int, int, int]
+LandmarkMap = dict[str, list[tuple[int, int]]]
 
 
 class FaceEngineImportError(RuntimeError):
@@ -135,6 +136,51 @@ class FaceRecognizer:
         backend = self.ensure_ready()
         raw = backend.face_locations(rgb_frame, model=self._model)
         return [(int(t), int(r), int(b), int(left)) for t, r, b, left in raw]
+
+    def detect_landmarks_rgb(
+        self,
+        rgb_frame: np.ndarray,
+        face_locations: Sequence[FaceBox] | None = None,
+        model: str = "large",
+    ) -> list[LandmarkMap]:
+        """Detect facial landmarks on an RGB frame, falling back to ``model='small'``."""
+        if face_locations is not None and len(face_locations) == 0:
+            return []
+
+        backend = self.ensure_ready()
+        locs_arg = list(face_locations) if face_locations is not None else None
+
+        raw: Any = None
+        primary_failed = False
+        try:
+            raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model=model)
+        except Exception:
+            if model == "small":
+                raise
+            primary_failed = True
+
+        if model != "small" and (primary_failed or (locs_arg and not raw)):
+            try:
+                raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model="small")
+            except Exception:
+                if primary_failed:
+                    raise
+                return []
+
+        if not raw:
+            return []
+
+        normalized: list[LandmarkMap] = []
+        for face_lm in raw:
+            if not isinstance(face_lm, dict):
+                continue
+            normalized.append(
+                {
+                    str(feature): [(int(pt[0]), int(pt[1])) for pt in points]
+                    for feature, points in face_lm.items()
+                }
+            )
+        return normalized
 
     def encode_faces_rgb(
         self,

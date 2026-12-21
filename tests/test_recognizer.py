@@ -164,3 +164,27 @@ def test_analyze_frame_and_confirm_full_res_use_consistent_strict_lt_tolerance()
     assert analysis.owner_present is False
     assert analysis.unknown_present is True
     assert rec.confirm_full_res(frame, known, tolerance=0.55) == (True, False)
+
+
+def test_detect_landmarks_rgb_uses_large_model_and_falls_back_to_small() -> None:
+    calls: list[str] = []
+
+    class _FallbackBackend:
+        def face_landmarks(self, rgb, face_locations=None, model="large"):
+            calls.append(model)
+            if model == "large":
+                raise RuntimeError("68-point model missing")
+            return [{"nose_tip": [(100, 120)], "left_eye": [(80, 90)], "right_eye": [(120, 90)]}]
+
+    rec = FaceRecognizer(backend=_FallbackBackend(), detect_scale=1.0)
+    rgb = np.zeros((200, 200, 3), dtype=np.uint8)
+
+    # Empty locations list short-circuits without calling backend.
+    assert rec.detect_landmarks_rgb(rgb, face_locations=[]) == []
+    assert calls == []
+
+    # Large model fails -> automatically falls back to small model.
+    lms = rec.detect_landmarks_rgb(rgb, face_locations=[(40, 150, 160, 50)], model="large")
+    assert calls == ["large", "small"]
+    assert len(lms) == 1
+    assert lms[0]["nose_tip"] == [(100, 120)]

@@ -10,17 +10,29 @@
     walk_away: "Walk-Away Auto-Lock",
   };
 
-  // Calm 5-sample auto-scan: 800ms lead-in + 1250ms between samples (~6-7s total)
-  // with ONE steady headline so instructions never flash mid-scan.
-  const SCAN_ANGLES = ["front", "front", "left", "right", "front"];
-  const SCAN_TOTAL = SCAN_ANGLES.length;
-  const SCAN_LEAD_IN_MS = 800;
-  const SCAN_SAMPLE_INTERVAL_MS = 1250;
-  const SCAN_RETRY_MS = 500;
-  const SCAN_IDLE_PROMPT = "Look straight at the camera";
-  const SCAN_IDLE_SUB = "Click Start when your face is in the frame.";
-  const SCAN_ACTIVE_PROMPT = "Slowly move your head slightly left, then right";
-  const SCAN_ACTIVE_SUB = "Keep your eyes on the screen";
+  // 3-Pose landmark-guided enrollment: Center (2x) -> Slight Left (2x) -> Slight Right (2x) = 6
+  const SCAN_TOTAL = 6;
+  const SCAN_POLL_MS = 350;
+  const YAW_GAUGE_MAX = 0.25;
+  const POSE_KEYS = ["left", "center", "right"];
+  const POSE_COPY = {
+    idle: {
+      prompt: "Look straight at the camera",
+      sub: "Click Start when your face is in the frame.",
+    },
+    center: {
+      prompt: "Look straight ahead",
+      sub: "Hold steady for a moment",
+    },
+    left: {
+      prompt: "Slowly turn slightly left",
+      sub: "Keep your eyes on the screen",
+    },
+    right: {
+      prompt: "Slowly turn slightly right",
+      sub: "Keep your eyes on the screen",
+    },
+  };
 
   let currentStatus = null;
   let currentConfig = null;
@@ -29,6 +41,7 @@
   let previewObjectUrl = null;
   let statusInFlight = false;
   let previewInFlight = false;
+  let captureInFlight = false;
   let toastTimer = null;
 
   // Onboarding & Scan state
@@ -38,6 +51,7 @@
   let scanRunning = false;
   let scanAbort = false;
   let scanCompleted = false;
+  let modalAutoCloseTimer = null;
 
   // DOM refs: Views & Toast
   const toastEl = document.getElementById("toast");
@@ -55,6 +69,17 @@
   const onboardPreviewWrap = document.getElementById("onboard-preview-wrap");
   const onboardPreviewImg = document.getElementById("onboard-preview-img");
   const onboardPreviewPlaceholder = document.getElementById("onboard-preview-placeholder");
+  const onboardPosePills = {
+    left: document.getElementById("onboard-pose-left"),
+    center: document.getElementById("onboard-pose-center"),
+    right: document.getElementById("onboard-pose-right"),
+  };
+  const onboardYawZones = {
+    left: document.getElementById("onboard-zone-left"),
+    center: document.getElementById("onboard-zone-center"),
+    right: document.getElementById("onboard-zone-right"),
+  };
+  const onboardYawDot = document.getElementById("onboard-yaw-dot");
   const onboardProgressTrack = document.getElementById("onboard-progress-track");
   const onboardProgressFill = document.getElementById("onboard-progress-fill");
   const onboardProgressLabel = document.getElementById("onboard-progress-label");
@@ -127,6 +152,17 @@
   const modalPreviewWrap = document.getElementById("modal-preview-wrap");
   const modalPreviewImg = document.getElementById("modal-preview-img");
   const modalPreviewPlaceholder = document.getElementById("modal-preview-placeholder");
+  const modalPosePills = {
+    left: document.getElementById("modal-pose-left"),
+    center: document.getElementById("modal-pose-center"),
+    right: document.getElementById("modal-pose-right"),
+  };
+  const modalYawZones = {
+    left: document.getElementById("modal-zone-left"),
+    center: document.getElementById("modal-zone-center"),
+    right: document.getElementById("modal-zone-right"),
+  };
+  const modalYawDot = document.getElementById("modal-yaw-dot");
   const modalProgressTrack = document.getElementById("modal-progress-track");
   const modalProgressFill = document.getElementById("modal-progress-fill");
   const modalProgressLabel = document.getElementById("modal-progress-label");
@@ -218,6 +254,9 @@
         wrapEl: onboardPreviewWrap,
         imgEl: onboardPreviewImg,
         placeholderEl: onboardPreviewPlaceholder,
+        posePills: onboardPosePills,
+        yawZones: onboardYawZones,
+        yawDotEl: onboardYawDot,
         trackEl: onboardProgressTrack,
         fillEl: onboardProgressFill,
         labelEl: onboardProgressLabel,
@@ -231,6 +270,9 @@
       wrapEl: modalPreviewWrap,
       imgEl: modalPreviewImg,
       placeholderEl: modalPreviewPlaceholder,
+      posePills: modalPosePills,
+      yawZones: modalYawZones,
+      yawDotEl: modalYawDot,
       trackEl: modalProgressTrack,
       fillEl: modalProgressFill,
       labelEl: modalProgressLabel,
@@ -238,12 +280,102 @@
     };
   }
 
-  function setScanProgress(ui, count) {
-    const clamped = Math.max(0, Math.min(SCAN_TOTAL, count));
-    const pct = Math.round((clamped / SCAN_TOTAL) * 100);
+  function setPoseHeadline(ui, poseKey) {
+    const copy = POSE_COPY[poseKey] || POSE_COPY.idle;
+    ui.promptEl.textContent = copy.prompt;
+    ui.subEl.textContent = copy.sub;
+  }
+
+  function setScanProgress(ui, count, total) {
+    const req = total || SCAN_TOTAL;
+    const clamped = Math.max(0, Math.min(req, count));
+    const pct = Math.round((clamped / req) * 100);
+    ui.trackEl.setAttribute("aria-valuemax", String(req));
     ui.trackEl.setAttribute("aria-valuenow", String(clamped));
     ui.fillEl.style.width = pct + "%";
-    ui.labelEl.textContent = clamped + " / " + SCAN_TOTAL;
+    ui.labelEl.textContent = clamped + " / " + req;
+  }
+
+  function resetPoseGauge(ui) {
+    POSE_KEYS.forEach(function (pose) {
+      const pill = ui.posePills[pose];
+      const zone = ui.yawZones[pose];
+      if (pill) {
+        pill.className = "pose-pill pose-pending";
+        const check = pill.querySelector(".pose-pill-check");
+        if (check) {
+          check.classList.add("hidden");
+        }
+      }
+      if (zone) {
+        zone.className = "yaw-zone yaw-zone-" + pose;
+      }
+    });
+    ui.yawDotEl.className = "yaw-dot yaw-dot-hidden";
+    ui.yawDotEl.style.left = "50%";
+    setScanProgress(ui, 0, SCAN_TOTAL);
+  }
+
+  function renderPoseGauge(ui, enrollment, isScanning) {
+    if (!enrollment) {
+      return;
+    }
+    const poses = enrollment.poses || {};
+    const targetPose = enrollment.target_pose || null;
+    const livePose = enrollment.live_pose || null;
+    const relYaw = enrollment.live_relative_yaw;
+    const captured =
+      typeof enrollment.captured_count === "number" ? enrollment.captured_count : 0;
+    const required =
+      typeof enrollment.required_count === "number" ? enrollment.required_count : SCAN_TOTAL;
+
+    POSE_KEYS.forEach(function (pose) {
+      const info = poses[pose] || { captured: 0, required: 2 };
+      const done = info.captured >= info.required;
+      const active = Boolean(isScanning) && targetPose === pose && !done;
+      const pill = ui.posePills[pose];
+      const zone = ui.yawZones[pose];
+
+      if (pill) {
+        let cls = "pose-pill ";
+        if (done) {
+          cls += "pose-done";
+        } else if (active) {
+          cls += info.captured > 0 ? "pose-active pose-partial" : "pose-active";
+        } else {
+          cls += "pose-pending";
+        }
+        pill.className = cls;
+        const check = pill.querySelector(".pose-pill-check");
+        if (check) {
+          check.classList.toggle("hidden", !done);
+        }
+      }
+
+      if (zone) {
+        let zCls = "yaw-zone yaw-zone-" + pose;
+        if (done) {
+          zCls += " zone-done";
+        } else if (active) {
+          zCls += " zone-active";
+        }
+        zone.className = zCls;
+      }
+    });
+
+    if (typeof relYaw === "number" && Number.isFinite(relYaw)) {
+      const clamped = Math.max(-YAW_GAUGE_MAX, Math.min(YAW_GAUGE_MAX, relYaw));
+      const pct = ((clamped + YAW_GAUGE_MAX) / (2 * YAW_GAUGE_MAX)) * 100;
+      ui.yawDotEl.style.left = pct.toFixed(1) + "%";
+      ui.yawDotEl.classList.remove("yaw-dot-hidden");
+      const activeTarget = isScanning && targetPose ? targetPose : "center";
+      ui.yawDotEl.classList.toggle("yaw-dot-ready", livePose === activeTarget);
+    } else {
+      ui.yawDotEl.classList.add("yaw-dot-hidden");
+      ui.yawDotEl.classList.remove("yaw-dot-ready");
+    }
+
+    setScanProgress(ui, captured, required);
   }
 
   function pulsePreview(wrapEl) {
@@ -258,7 +390,7 @@
       badgeEl.textContent = "Starting camera…";
       badgeEl.className = "face-badge badge-neutral";
     } else if (faceCount === 1) {
-      badgeEl.textContent = "Face locked ✓";
+      badgeEl.textContent = "Face detected ✓";
       badgeEl.className = "face-badge badge-ok";
     } else if (faceCount === 0) {
       badgeEl.textContent = "Center your face";
@@ -278,9 +410,8 @@
     }
     onboardingCameraStarted = true;
     const ui = getScanUI("onboarding");
-    setScanProgress(ui, 0);
-    ui.promptEl.textContent = SCAN_IDLE_PROMPT;
-    ui.subEl.textContent = SCAN_IDLE_SUB;
+    resetPoseGauge(ui);
+    setPoseHeadline(ui, "idle");
     ui.badgeEl.textContent = "Starting camera…";
     ui.badgeEl.className = "face-badge badge-neutral";
     ui.startBtn.disabled = false;
@@ -390,13 +521,19 @@
         st.encodings_count + " local face encodings stored in ~/.face_lock/encodings.npz.";
     }
 
-    // Live single-face status badge during onboarding or re-enroll modal
-    if (st.enrollment && st.enrollment.active && !scanRunning) {
+    // Live single-face status badge & yaw gauge during onboarding or re-enroll modal
+    if (st.enrollment && st.enrollment.active) {
       const count = st.enrollment.live_face_count;
       if (!st.enrolled && !inOnboardingStep2) {
-        updateFaceBadge(onboardFaceBadge, count);
+        renderPoseGauge(getScanUI("onboarding"), st.enrollment, scanRunning);
+        if (!scanRunning) {
+          updateFaceBadge(onboardFaceBadge, count);
+        }
       } else if (reenrollModalOpen && !scanCompleted) {
-        updateFaceBadge(modalFaceBadge, count);
+        renderPoseGauge(getScanUI("modal"), st.enrollment, scanRunning);
+        if (!scanRunning) {
+          updateFaceBadge(modalFaceBadge, count);
+        }
       }
     }
 
@@ -588,8 +725,8 @@
     }
   }
 
-  async function runContinuousScan(mode) {
-    if (scanRunning) {
+  async function runGuidedScan(mode) {
+    if (scanRunning || captureInFlight) {
       return;
     }
     const ui = getScanUI(mode);
@@ -598,63 +735,86 @@
     scanCompleted = false;
     ui.startBtn.disabled = true;
     ui.startBtn.textContent = "Scanning…";
-    setScanProgress(ui, 0);
 
-    // Switch ONCE to a single calm, readable headline for the entire scan.
-    ui.promptEl.textContent = SCAN_ACTIVE_PROMPT;
-    ui.subEl.textContent = SCAN_ACTIVE_SUB;
-    ui.badgeEl.textContent = "Get ready…";
-    ui.badgeEl.className = "face-badge badge-neutral";
-
-    // 800ms lead-in gives the user time to look back up from the button to the webcam.
-    await sleepMs(SCAN_LEAD_IN_MS);
-
-    let captured = 0;
     try {
-      while (captured < SCAN_TOTAL) {
-        if (scanAbort) {
-          return;
-        }
-        const angle = SCAN_ANGLES[captured] || "front";
-        ui.badgeEl.textContent = "Capturing " + (captured + 1) + " of " + SCAN_TOTAL + "…";
-        ui.badgeEl.className = "face-badge badge-ok";
+      // Ensure enrollment session is active (e.g. if retrying after an error).
+      if (!currentStatus || !currentStatus.enrolling) {
+        const started = await apiRequest("POST", "/api/enrollment/start", {});
+        renderPoseGauge(ui, started, true);
+      }
 
+      let activePose =
+        (currentStatus && currentStatus.enrollment && currentStatus.enrollment.target_pose) ||
+        "center";
+      if (currentStatus && currentStatus.enrollment) {
+        renderPoseGauge(ui, currentStatus.enrollment, true);
+      }
+      setPoseHeadline(ui, activePose);
+      ui.badgeEl.textContent = "Hold steady…";
+      ui.badgeEl.className = "face-badge badge-neutral";
+
+      while (!scanAbort && activePose) {
         let res;
+        captureInFlight = true;
         try {
-          res = await apiRequest("POST", "/api/enrollment/capture", { angle: angle });
+          res = await apiRequest("POST", "/api/enrollment/capture", { angle: activePose });
         } catch (err) {
-          showToast(err.message, true);
-          await sleepMs(SCAN_RETRY_MS);
+          if (!scanAbort) {
+            showToast(err.message, true);
+          }
+          await sleepMs(SCAN_POLL_MS);
           continue;
+        } finally {
+          captureInFlight = false;
         }
 
         if (scanAbort) {
           return;
         }
 
-        if (res.accepted) {
-          captured = res.total_captured || captured + 1;
-          setScanProgress(ui, captured);
-          pulsePreview(ui.wrapEl);
-          if (captured < SCAN_TOTAL) {
-            ui.badgeEl.textContent = "Captured " + captured + " of " + SCAN_TOTAL + " ✓";
-            ui.badgeEl.className = "face-badge badge-ok";
-            await sleepMs(SCAN_SAMPLE_INTERVAL_MS);
+        renderPoseGauge(ui, res, true);
+
+        if (res.status === "ok") {
+          if (res.accepted) {
+            pulsePreview(ui.wrapEl);
           }
+          if (res.all_captured || !res.target_pose) {
+            activePose = null;
+            break;
+          }
+          if (res.target_pose !== activePose) {
+            // Calm single transition only when a pose zone finishes.
+            activePose = res.target_pose;
+            setPoseHeadline(ui, activePose);
+            ui.badgeEl.textContent = "Pose captured ✓";
+            ui.badgeEl.className = "face-badge badge-ok";
+          } else {
+            ui.badgeEl.textContent = "Hold steady…";
+            ui.badgeEl.className = "face-badge badge-ok";
+          }
+        } else if (res.status === "wrong_pose") {
+          // Stay calm — no red banner; guide smoothly with the live yaw dot & active zone.
+          if (activePose === "center") {
+            ui.badgeEl.textContent = "Look straight ahead";
+          } else if (activePose === "left") {
+            ui.badgeEl.textContent = "Turn slightly left into zone";
+          } else {
+            ui.badgeEl.textContent = "Turn slightly right into zone";
+          }
+          ui.badgeEl.className = "face-badge badge-neutral";
         } else if (res.status === "multiple_faces") {
           // Keep main headline untouched; update only the small status pill.
           ui.badgeEl.textContent = "Only 1 person in frame";
           ui.badgeEl.className = "face-badge badge-err";
-          await sleepMs(SCAN_RETRY_MS);
         } else if (res.status === "no_face") {
           ui.badgeEl.textContent = "Turn slightly back — keep both eyes visible";
           ui.badgeEl.className = "face-badge badge-warn";
-          await sleepMs(SCAN_RETRY_MS);
         } else {
           ui.badgeEl.textContent = "Hold steady…";
-          ui.badgeEl.className = "face-badge badge-warn";
-          await sleepMs(SCAN_RETRY_MS);
+          ui.badgeEl.className = "face-badge badge-neutral";
         }
+
+        await sleepMs(SCAN_POLL_MS);
       }
 
       if (scanAbort) {
@@ -681,7 +841,16 @@
         cancelReenrollBtn.classList.add("hidden");
         modalDoneBtn.classList.remove("hidden");
         await pollStatus();
-        showToast("Face profile updated ✓", false);
+        showToast("Face Profile Updated ✓", false);
+        if (modalAutoCloseTimer) {
+          clearTimeout(modalAutoCloseTimer);
+        }
+        modalAutoCloseTimer = setTimeout(function () {
+          modalAutoCloseTimer = null;
+          if (reenrollModalOpen && scanCompleted) {
+            closeReenrollModal(false);
+          }
+        }, 900);
       }
     } catch (err) {
       if (!scanAbort) {
@@ -691,17 +860,21 @@
       }
     } finally {
       scanRunning = false;
+      captureInFlight = false;
     }
   }
 
   async function openReenrollModal() {
+    if (modalAutoCloseTimer) {
+      clearTimeout(modalAutoCloseTimer);
+      modalAutoCloseTimer = null;
+    }
     scanAbort = false;
     scanRunning = false;
     scanCompleted = false;
     const ui = getScanUI("modal");
-    setScanProgress(ui, 0);
-    ui.promptEl.textContent = SCAN_IDLE_PROMPT;
-    ui.subEl.textContent = SCAN_IDLE_SUB;
+    resetPoseGauge(ui);
+    setPoseHeadline(ui, "idle");
     ui.badgeEl.textContent = "Starting camera…";
     ui.badgeEl.className = "face-badge badge-neutral";
     modalPreviewImg.classList.add("hidden");
@@ -726,6 +899,10 @@
   }
 
   async function closeReenrollModal(sendCancel) {
+    if (modalAutoCloseTimer) {
+      clearTimeout(modalAutoCloseTimer);
+      modalAutoCloseTimer = null;
+    }
     scanAbort = true;
     scanRunning = false;
     reenrollModalOpen = false;
@@ -745,7 +922,7 @@
   // ================================================================
 
   onboardStartScanBtn.addEventListener("click", function () {
-    runContinuousScan("onboarding");
+    runGuidedScan("onboarding");
   });
 
   onboardTgTestBtn.addEventListener("click", async function () {
@@ -956,7 +1133,7 @@
     closeReenrollModal(false);
   });
   modalStartScanBtn.addEventListener("click", function () {
-    runContinuousScan("modal");
+    runGuidedScan("modal");
   });
 
   resetFaceBtn.addEventListener("click", async function () {
@@ -990,10 +1167,11 @@
   });
 
   function scheduleStatusPoll() {
+    const delayMs = currentStatus && currentStatus.enrolling ? 300 : 1500;
     setTimeout(async function () {
       await pollStatus();
       scheduleStatusPoll();
-    }, 1500);
+    }, delayMs);
   }
 
   function schedulePreviewPoll() {

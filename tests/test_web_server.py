@@ -44,7 +44,12 @@ class _FakeCamera:
     def read(self) -> tuple[bool, np.ndarray | None]:
         if not self.isOpened():
             return False, None
-        return True, np.full((64, 64, 3), 120, dtype=np.uint8)
+        frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        # Asymmetric left/right column marker so mock landmarks can distinguish raw
+        # vs horizontally flipped (mirrored) frames just like a real camera image.
+        frame[:, 0, 0] = 200
+        frame[:, -1, 0] = 50
+        return True, frame
 
     def release(self) -> None:
         if self._opened and not self._released:
@@ -58,6 +63,8 @@ class _FakeRecognizer:
 
     def __init__(self) -> None:
         self.face_mode: str = "single"  # "single" | "none" | "multiple"
+        # Desired mirror-space head yaw (-1..+1): <0 = left, 0 = center, >0 = right.
+        self.pose_yaw: float = 0.0
         self.owner_vec = np.linspace(0.0, 0.25, 128, dtype=np.float64)
 
     def ensure_ready(self) -> None:
@@ -69,6 +76,34 @@ class _FakeRecognizer:
         if self.face_mode == "multiple":
             return [(5, 25, 25, 5), (30, 55, 55, 30)]
         return [(10, 40, 40, 10)]
+
+    def detect_landmarks_rgb(
+        self,
+        rgb_frame: np.ndarray,
+        face_locations: Any = None,
+        model: str = "large",
+    ) -> list[dict[str, list[tuple[int, int]]]]:
+        locs = (
+            face_locations
+            if face_locations is not None
+            else self.detect_locations_rgb(rgb_frame)
+        )
+        if not locs:
+            return []
+        # In raw BGR->RGB frames, column 0 has B(ch 2)==200; in mirrored frames, column -1 has 200.
+        is_mirrored = bool(rgb_frame.shape[1] >= 2 and int(rgb_frame[0, -1, 2]) == 200)
+        mid_x = 200
+        half_w = 100
+        nose_x = int(round(mid_x + self.pose_yaw * half_w)) if is_mirrored else int(
+            round(mid_x - self.pose_yaw * half_w)
+        )
+        return [
+            {
+                "chin": [(mid_x - half_w, 180), (mid_x, 260), (mid_x + half_w, 180)],
+                "nose_tip": [(nose_x, 175)],
+            }
+            for _ in locs
+        ]
 
     def encode_faces_rgb(self, rgb_frame: np.ndarray, locations: Any) -> list[np.ndarray]:
         return [self.owner_vec.copy() for _ in locations]
@@ -485,27 +520,50 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     )
     assert st == 400
 
-    # Start guided 5-sample continuous enrollment.
+    # Start guided 3-pose (Center -> Slight Left -> Slight Right) enrollment.
     st, _, body = _raw_request(
         port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
-    assert json.loads(body)["active"] is True
+    started = json.loads(body)
+    assert started["active"] is True
+    assert started["target_pose"] == "center"
+    assert started["required_count"] == 6
 
     # Before first preview frame is analyzed, live_face_count must be None (no false warning).
     st, _, status_body = _raw_request(
         port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
     )
     assert st == 200
-    assert json.loads(status_body)["enrollment"]["live_face_count"] is None
+    enr_before = json.loads(status_body)["enrollment"]
+    assert enr_before["live_face_count"] is None
+    assert enr_before["target_pose"] == "center"
 
-    # Preview returns 200 JPEG while enrolling.
+    # Preview returns 200 JPEG while enrolling and populates live landmark yaw telemetry.
+    recognizer.face_mode = "single"
+    recognizer.pose_yaw = 0.02
     st, hdrs, jpeg_body = _raw_request(
         port, "GET", "/api/preview.jpg", headers={"Host": f"127.0.0.1:{port}"}
     )
     assert st == 200
     assert hdrs["content-type"] == "image/jpeg"
     assert jpeg_body.startswith(b"\xff\xd8")
+
+    st, _, status_body = _raw_request(
+        port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    enr_live = json.loads(status_body)["enrollment"]
+    assert enr_live["live_face_count"] == 1
+    assert enr_live["live_yaw"] == pytest.approx(0.02, abs=0.015)
+    assert enr_live["live_relative_yaw"] == pytest.approx(0.02, abs=0.015)
+    assert enr_live["live_pose"] == "center"
+    assert enr_live["target_pose"] == "center"
+    assert enr_live["poses"] == {
+        "center": {"captured": 0, "required": 2},
+        "left": {"captured": 0, "required": 2},
+        "right": {"captured": 0, "required": 2},
+    }
 
     # Reject no_face and multiple_faces frames.
     recognizer.face_mode = "none"
@@ -514,7 +572,7 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
         "POST",
         "/api/enrollment/capture",
         headers=_auth_headers(web_env),
-        body=json.dumps({"angle": "front"}).encode(),
+        body=json.dumps({"angle": "center"}).encode(),
     )
     assert st == 200
     assert json.loads(body)["status"] == "no_face"
@@ -526,43 +584,123 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
         "POST",
         "/api/enrollment/capture",
         headers=_auth_headers(web_env),
-        body=json.dumps({"angle": "front"}).encode(),
+        body=json.dumps({"angle": "center"}).encode(),
     )
     assert st == 200
     assert json.loads(body)["status"] == "multiple_faces"
     assert json.loads(body)["accepted"] is False
 
-    # Capture 5 continuous samples (front, front, left, right, front).
+    # Attempting to capture "left" while looking straight MUST return wrong_pose
+    # and MUST NOT advance captured_count.
     recognizer.face_mode = "single"
-    last_payload: dict[str, Any] = {}
-    for idx, angle in enumerate(("front", "front", "left", "right", "front"), start=1):
+    recognizer.pose_yaw = 0.02
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/enrollment/capture",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"angle": "left"}).encode(),
+    )
+    assert st == 200
+    wrong = json.loads(body)
+    assert wrong["status"] == "wrong_pose"
+    assert wrong["accepted"] is False
+    assert wrong["target_pose"] == "left"
+    assert wrong["live_pose"] == "center"
+    assert wrong["captured_count"] == 0
+
+    # Pose 1: Center (2x at yaw=+0.04 -> calibrates baseline_yaw=+0.04).
+    recognizer.pose_yaw = 0.04
+    for expected_count in (1, 2):
         st, _, body = _raw_request(
             port,
             "POST",
             "/api/enrollment/capture",
             headers=_auth_headers(web_env),
-            body=json.dumps({"angle": angle}).encode(),
+            body=json.dumps({"angle": "center"}).encode(),
         )
         assert st == 200
-        last_payload = json.loads(body)
-        assert last_payload["status"] == "ok"
-        assert last_payload["accepted"] is True
-        assert last_payload["total_captured"] == idx
-        assert last_payload["total_required"] == 5
+        payload = json.loads(body)
+        assert payload["status"] == "ok"
+        assert payload["accepted"] is True
+        assert payload["captured_count"] == expected_count
+        assert payload["required_count"] == 6
 
-    assert last_payload["all_captured"] is True
-    assert last_payload["total_captured"] == 5
+    assert payload["baseline_yaw"] == pytest.approx(0.04, abs=0.015)
+    assert payload["target_pose"] == "left"
 
-    # Complete enrollment -> atomic .npz save + immediate hot-reload.
+    # Cannot complete before all 3 poses are satisfied.
+    st, _, _ = _raw_request(
+        port, "POST", "/api/enrollment/complete", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 400
+
+    # Still looking straight (yaw=+0.04, delta=0.0) while target is "left" -> wrong_pose!
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/enrollment/capture",
+        headers=_auth_headers(web_env),
+        body=b"{}",  # omitted angle defaults to current target_pose ("left")
+    )
+    assert st == 200
+    wrong_after_center = json.loads(body)
+    assert wrong_after_center["status"] == "wrong_pose"
+    assert wrong_after_center["target_pose"] == "left"
+    assert wrong_after_center["captured_count"] == 2
+
+    # Pose 2: Slight Left (yaw=-0.08 -> delta = -0.12 <= -0.10 relative to baseline +0.04).
+    recognizer.pose_yaw = -0.08
+    for expected_count, req_body in ((3, b"{}"), (4, json.dumps({"angle": "left"}).encode())):
+        st, _, body = _raw_request(
+            port,
+            "POST",
+            "/api/enrollment/capture",
+            headers=_auth_headers(web_env),
+            body=req_body,
+        )
+        assert st == 200
+        payload = json.loads(body)
+        assert payload["status"] == "ok"
+        assert payload["accepted"] is True
+        assert payload["captured_count"] == expected_count
+
+    assert payload["target_pose"] == "right"
+
+    # Pose 3: Slight Right (yaw=+0.16 -> delta = +0.12 >= +0.10 relative to baseline +0.04).
+    recognizer.pose_yaw = 0.16
+    for expected_count in (5, 6):
+        st, _, body = _raw_request(
+            port,
+            "POST",
+            "/api/enrollment/capture",
+            headers=_auth_headers(web_env),
+            body=json.dumps({"angle": "right"}).encode(),
+        )
+        assert st == 200
+        payload = json.loads(body)
+        assert payload["status"] == "ok"
+        assert payload["accepted"] is True
+        assert payload["captured_count"] == expected_count
+
+    assert payload["all_captured"] is True
+    assert payload["target_pose"] is None
+    assert payload["poses"] == {
+        "center": {"captured": 2, "required": 2},
+        "left": {"captured": 2, "required": 2},
+        "right": {"captured": 2, "required": 2},
+    }
+
+    # Complete enrollment -> atomic .npz save (6, 128) + immediate hot-reload.
     st, _, body = _raw_request(
         port, "POST", "/api/enrollment/complete", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     completed = json.loads(body)
     assert completed["saved"] is True
-    assert completed["encodings_count"] == 5
+    assert completed["encodings_count"] == 6
     assert enc_path.is_file()
-    assert load_encodings(enc_path, legacy_path=None).shape == (5, 128)
+    assert load_encodings(enc_path, legacy_path=None).shape == (6, 128)
 
     # Arm immediately without restarting!
     st, _, body = _raw_request(
@@ -608,8 +746,11 @@ def test_enrollment_preview_does_not_hold_op_lock_during_detection(
 
     entered_detect = threading.Event()
     release_detect = threading.Event()
+    entered_landmarks = threading.Event()
+    release_landmarks = threading.Event()
     seen_shapes: list[tuple[int, ...]] = []
     orig_detect = recognizer.detect_locations_rgb
+    orig_landmarks = recognizer.detect_landmarks_rgb
 
     def slow_detect(rgb_frame: np.ndarray) -> list[tuple[int, int, int, int]]:
         seen_shapes.append(rgb_frame.shape)
@@ -617,7 +758,15 @@ def test_enrollment_preview_does_not_hold_op_lock_during_detection(
         release_detect.wait(timeout=5.0)
         return orig_detect(rgb_frame)
 
+    def slow_landmarks(
+        rgb_frame: np.ndarray, face_locations: Any = None, model: str = "large"
+    ) -> list[dict[str, list[tuple[int, int]]]]:
+        entered_landmarks.set()
+        release_landmarks.wait(timeout=5.0)
+        return orig_landmarks(rgb_frame, face_locations=face_locations, model=model)
+
     recognizer.detect_locations_rgb = slow_detect  # type: ignore[method-assign]
+    recognizer.detect_landmarks_rgb = slow_landmarks  # type: ignore[method-assign]
 
     preview_result: list[int] = []
 
@@ -634,12 +783,20 @@ def test_enrollment_preview_does_not_hold_op_lock_during_detection(
         # Small frames (<= 640px wide) keep 1.0x resolution so slight side turns stay sharp.
         assert seen_shapes and seen_shapes[0][:2] == (64, 64)
 
-        # /api/status and /api/enrollment/cancel MUST complete immediately while
-        # slow_detect is blocked, proving _op_lock is NOT held during detection.
+        # /api/status MUST complete immediately while slow_detect is blocked.
         st_status, _, _ = _raw_request(
             port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
         )
         assert st_status == 200
+
+        # Release face detection and verify _op_lock is STILL released during landmark detection.
+        release_detect.set()
+        assert entered_landmarks.wait(timeout=3.0)
+
+        st_status2, _, _ = _raw_request(
+            port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st_status2 == 200
 
         st_cancel, _, _ = _raw_request(
             port, "POST", "/api/enrollment/cancel", headers=_auth_headers(web_env), body=b"{}"
@@ -647,6 +804,7 @@ def test_enrollment_preview_does_not_hold_op_lock_during_detection(
         assert st_cancel == 200
     finally:
         release_detect.set()
+        release_landmarks.set()
         t.join(timeout=3.0)
 
     assert preview_result == [200]

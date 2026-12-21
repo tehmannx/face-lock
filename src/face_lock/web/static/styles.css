@@ -272,6 +272,134 @@ code {
   box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.35);
 }
 
+/* 3-Zone Pose Track & Live Head-Angle Gauge */
+.pose-gauge {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pose-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pose-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.pose-pending {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.pose-active {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+  animation: posePulse 1.8s ease-in-out infinite;
+}
+
+.pose-active.pose-partial {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: var(--emerald);
+  color: #d1fae5;
+}
+
+.pose-done {
+  background: var(--emerald-bg);
+  border-color: rgba(16, 185, 129, 0.65);
+  color: #6ee7b7;
+}
+
+.pose-pill-check {
+  font-weight: 700;
+}
+
+@keyframes posePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(56, 189, 248, 0);
+  }
+}
+
+.yaw-track {
+  position: relative;
+  height: 12px;
+  border-radius: 999px;
+  background: #0b111d;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: stretch;
+}
+
+.yaw-zone {
+  height: 100%;
+  transition: background-color 0.2s ease;
+}
+
+.yaw-zone-left {
+  width: 30%;
+  border-radius: 999px 0 0 999px;
+  border-right: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.yaw-zone-center {
+  width: 40%;
+  border-right: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.yaw-zone-right {
+  width: 30%;
+  border-radius: 0 999px 999px 0;
+}
+
+.yaw-zone.zone-active {
+  background: rgba(56, 189, 248, 0.24);
+}
+
+.yaw-zone.zone-done {
+  background: rgba(16, 185, 129, 0.22);
+}
+
+.yaw-dot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: #38bdf8;
+  border: 2px solid #0b0f17;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
+  transition: left 0.16s ease-out, background-color 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+  pointer-events: none;
+}
+
+.yaw-dot.yaw-dot-ready {
+  background: var(--emerald);
+  box-shadow: 0 0 12px rgba(16, 185, 129, 0.9);
+}
+
+.yaw-dot.yaw-dot-hidden {
+  opacity: 0;
+}
+
 .scan-progress-wrap {
   display: flex;
   align-items: center;
