@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,7 +33,13 @@ def load_face_recognition_module() -> Any:
     ``face_recognition`` guarantees missing models or ``pkg_resources`` fail loudly.
     """
     try:
-        importlib.import_module("face_recognition_models")
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"pkg_resources is deprecated.*",
+                category=UserWarning,
+            )
+            importlib.import_module("face_recognition_models")
     except Exception as exc:
         raise FaceEngineImportError(
             "Failed to import `face_recognition_models` (required by `face_recognition`). "

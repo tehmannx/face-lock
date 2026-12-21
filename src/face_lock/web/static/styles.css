@@ -215,6 +215,12 @@ code {
   color: var(--text);
 }
 
+.scan-sub-caption {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
 .face-badge {
   display: inline-flex;
   align-items: center;

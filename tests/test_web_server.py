@@ -485,12 +485,19 @@ def test_three_angle_enrollment_hot_reload_arm_disarm_and_single_camera_owner(
     )
     assert st == 400
 
-    # Start guided 3-angle enrollment.
+    # Start guided 5-sample continuous enrollment.
     st, _, body = _raw_request(
         port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
     assert json.loads(body)["active"] is True
+
+    # Before first preview frame is analyzed, live_face_count must be None (no false warning).
+    st, _, status_body = _raw_request(
+        port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    assert json.loads(status_body)["enrollment"]["live_face_count"] is None
 
     # Preview returns 200 JPEG while enrolling.
     st, hdrs, jpeg_body = _raw_request(

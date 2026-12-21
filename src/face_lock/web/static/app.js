@@ -10,15 +10,17 @@
     walk_away: "Walk-Away Auto-Lock",
   };
 
-  // Apple Face ID-style 5-sample continuous scan (~0.65s cadence, ~3-4s total).
-  const SCAN_STEPS = [
-    { angle: "front", prompt: "Look straight at the camera" },
-    { angle: "front", prompt: "Hold steady" },
-    { angle: "left", prompt: "Turn slightly left — keep eyes on screen" },
-    { angle: "right", prompt: "Turn slightly right — keep eyes on screen" },
-    { angle: "front", prompt: "Look straight — finishing up" },
-  ];
-  const SCAN_TOTAL = SCAN_STEPS.length;
+  // Calm 5-sample auto-scan: 800ms lead-in + 1250ms between samples (~6-7s total)
+  // with ONE steady headline so instructions never flash mid-scan.
+  const SCAN_ANGLES = ["front", "front", "left", "right", "front"];
+  const SCAN_TOTAL = SCAN_ANGLES.length;
+  const SCAN_LEAD_IN_MS = 800;
+  const SCAN_SAMPLE_INTERVAL_MS = 1250;
+  const SCAN_RETRY_MS = 500;
+  const SCAN_IDLE_PROMPT = "Look straight at the camera";
+  const SCAN_IDLE_SUB = "Click Start when your face is in the frame.";
+  const SCAN_ACTIVE_PROMPT = "Slowly move your head slightly left, then right";
+  const SCAN_ACTIVE_SUB = "Keep your eyes on the screen";
 
   let currentStatus = null;
   let currentConfig = null;
@@ -48,6 +50,7 @@
   const onboardStep1 = document.getElementById("onboard-step-1");
   const onboardStep2 = document.getElementById("onboard-step-2");
   const onboardScanPrompt = document.getElementById("onboard-scan-prompt");
+  const onboardScanSub = document.getElementById("onboard-scan-sub");
   const onboardFaceBadge = document.getElementById("onboard-face-badge");
   const onboardPreviewWrap = document.getElementById("onboard-preview-wrap");
   const onboardPreviewImg = document.getElementById("onboard-preview-img");
@@ -119,6 +122,7 @@
   const closeReenrollBtn = document.getElementById("close-reenroll-btn");
   const cancelReenrollBtn = document.getElementById("cancel-reenroll-btn");
   const modalScanPrompt = document.getElementById("modal-scan-prompt");
+  const modalScanSub = document.getElementById("modal-scan-sub");
   const modalFaceBadge = document.getElementById("modal-face-badge");
   const modalPreviewWrap = document.getElementById("modal-preview-wrap");
   const modalPreviewImg = document.getElementById("modal-preview-img");
@@ -209,6 +213,7 @@
     if (mode === "onboarding") {
       return {
         promptEl: onboardScanPrompt,
+        subEl: onboardScanSub,
         badgeEl: onboardFaceBadge,
         wrapEl: onboardPreviewWrap,
         imgEl: onboardPreviewImg,
@@ -221,6 +226,7 @@
     }
     return {
       promptEl: modalScanPrompt,
+      subEl: modalScanSub,
       badgeEl: modalFaceBadge,
       wrapEl: modalPreviewWrap,
       imgEl: modalPreviewImg,
@@ -248,17 +254,20 @@
   }
 
   function updateFaceBadge(badgeEl, faceCount) {
-    if (faceCount === 1) {
+    if (faceCount === null || faceCount === undefined) {
+      badgeEl.textContent = "Starting camera…";
+      badgeEl.className = "face-badge badge-neutral";
+    } else if (faceCount === 1) {
       badgeEl.textContent = "Face locked ✓";
       badgeEl.className = "face-badge badge-ok";
     } else if (faceCount === 0) {
       badgeEl.textContent = "Center your face";
       badgeEl.className = "face-badge badge-warn";
     } else if (typeof faceCount === "number" && faceCount > 1) {
-      badgeEl.textContent = "Multiple faces — ask bystanders to step aside";
+      badgeEl.textContent = "Only 1 person in frame";
       badgeEl.className = "face-badge badge-err";
     } else {
-      badgeEl.textContent = "Position your face in frame";
+      badgeEl.textContent = "Starting camera…";
       badgeEl.className = "face-badge badge-neutral";
     }
   }
@@ -270,8 +279,9 @@
     onboardingCameraStarted = true;
     const ui = getScanUI("onboarding");
     setScanProgress(ui, 0);
-    ui.promptEl.textContent = "Look straight at the camera";
-    ui.badgeEl.textContent = "Connecting camera…";
+    ui.promptEl.textContent = SCAN_IDLE_PROMPT;
+    ui.subEl.textContent = SCAN_IDLE_SUB;
+    ui.badgeEl.textContent = "Starting camera…";
     ui.badgeEl.className = "face-badge badge-neutral";
     ui.startBtn.disabled = false;
     ui.startBtn.textContent = "Start Face Scan";
@@ -590,23 +600,31 @@
     ui.startBtn.textContent = "Scanning…";
     setScanProgress(ui, 0);
 
+    // Switch ONCE to a single calm, readable headline for the entire scan.
+    ui.promptEl.textContent = SCAN_ACTIVE_PROMPT;
+    ui.subEl.textContent = SCAN_ACTIVE_SUB;
+    ui.badgeEl.textContent = "Get ready…";
+    ui.badgeEl.className = "face-badge badge-neutral";
+
+    // 800ms lead-in gives the user time to look back up from the button to the webcam.
+    await sleepMs(SCAN_LEAD_IN_MS);
+
     let captured = 0;
     try {
       while (captured < SCAN_TOTAL) {
         if (scanAbort) {
           return;
         }
-        const step = SCAN_STEPS[captured];
-        ui.promptEl.textContent = step.prompt;
+        const angle = SCAN_ANGLES[captured] || "front";
         ui.badgeEl.textContent = "Capturing " + (captured + 1) + " of " + SCAN_TOTAL + "…";
         ui.badgeEl.className = "face-badge badge-ok";
 
         let res;
         try {
-          res = await apiRequest("POST", "/api/enrollment/capture", { angle: step.angle });
+          res = await apiRequest("POST", "/api/enrollment/capture", { angle: angle });
         } catch (err) {
           showToast(err.message, true);
-          await sleepMs(750);
+          await sleepMs(SCAN_RETRY_MS);
           continue;
         }
 
@@ -619,23 +637,23 @@
           setScanProgress(ui, captured);
           pulsePreview(ui.wrapEl);
           if (captured < SCAN_TOTAL) {
-            await sleepMs(650);
+            ui.badgeEl.textContent = "Captured " + captured + " of " + SCAN_TOTAL + " ✓";
+            ui.badgeEl.className = "face-badge badge-ok";
+            await sleepMs(SCAN_SAMPLE_INTERVAL_MS);
           }
         } else if (res.status === "multiple_faces") {
-          ui.promptEl.textContent = "Only 1 face allowed — bystanders blocked";
-          ui.badgeEl.textContent = "Multiple faces — ask bystanders to step aside";
+          // Keep main headline untouched; update only the small status pill.
+          ui.badgeEl.textContent = "Only 1 person in frame";
           ui.badgeEl.className = "face-badge badge-err";
-          await sleepMs(700);
+          await sleepMs(SCAN_RETRY_MS);
         } else if (res.status === "no_face") {
-          ui.promptEl.textContent = "Turn slightly back — keep both eyes visible";
-          ui.badgeEl.textContent = "Center your face";
+          ui.badgeEl.textContent = "Turn slightly back — keep both eyes visible";
           ui.badgeEl.className = "face-badge badge-warn";
-          await sleepMs(550);
+          await sleepMs(SCAN_RETRY_MS);
         } else {
-          ui.promptEl.textContent = res.message || "Hold steady…";
-          ui.badgeEl.textContent = "Retrying…";
+          ui.badgeEl.textContent = "Hold steady…";
           ui.badgeEl.className = "face-badge badge-warn";
-          await sleepMs(600);
+          await sleepMs(SCAN_RETRY_MS);
         }
       }
 
@@ -643,8 +661,7 @@
         return;
       }
 
-      ui.promptEl.textContent = "Saving face profile…";
-      ui.badgeEl.textContent = "Almost done";
+      ui.badgeEl.textContent = "Saving face profile…";
       ui.badgeEl.className = "face-badge badge-neutral";
 
       await apiRequest("POST", "/api/enrollment/complete", {});
@@ -657,6 +674,7 @@
         showOnboardingStep(2);
       } else {
         ui.promptEl.textContent = "Face Profile Updated ✓";
+        ui.subEl.textContent = "Your new face encodings are active.";
         ui.badgeEl.textContent = "Ready to arm";
         ui.badgeEl.className = "face-badge badge-ok";
         modalStartScanBtn.classList.add("hidden");
@@ -682,8 +700,9 @@
     scanCompleted = false;
     const ui = getScanUI("modal");
     setScanProgress(ui, 0);
-    ui.promptEl.textContent = "Look straight at the camera";
-    ui.badgeEl.textContent = "Connecting camera…";
+    ui.promptEl.textContent = SCAN_IDLE_PROMPT;
+    ui.subEl.textContent = SCAN_IDLE_SUB;
+    ui.badgeEl.textContent = "Starting camera…";
     ui.badgeEl.className = "face-badge badge-neutral";
     modalPreviewImg.classList.add("hidden");
     modalPreviewPlaceholder.classList.remove("hidden");
