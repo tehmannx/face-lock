@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -98,8 +99,16 @@ class FaceRecognizer:
         detect_scale: float = DETECT_SCALE,
         model: str = "hog",
     ) -> None:
-        if detect_scale <= 0 or detect_scale > 1.0:
-            raise ValueError(f"detect_scale must be in (0, 1.0], got {detect_scale!r}")
+        if (
+            isinstance(detect_scale, bool)
+            or not isinstance(detect_scale, (int, float))
+            or not math.isfinite(detect_scale)
+            or detect_scale <= 0
+            or detect_scale > 1.0
+        ):
+            raise ValueError(
+                f"detect_scale must be a finite number in (0, 1.0], got {detect_scale!r}"
+            )
         self._backend = backend
         self._detect_scale = detect_scale
         self._model = model
@@ -160,8 +169,7 @@ class FaceRecognizer:
         for enc, loc in zip(encodings, locations, strict=False):
             distances = np.asarray(backend.face_distance(known_encodings, enc), dtype=np.float64)
             min_dist = float(distances.min()) if distances.size else float("inf")
-            matches = backend.compare_faces(known_encodings, enc, tolerance=tolerance)
-            is_known = bool(any(matches))
+            is_known = min_dist < tolerance
 
             top, right, bottom, left = loc
             full_loc: FaceBox = (

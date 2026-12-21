@@ -632,3 +632,73 @@ def test_full_res_confirmation_exception_does_not_crash_monitor_loop(tmp_path: P
         assert engine.get_status().running is True
     finally:
         engine.stop()
+
+
+def test_disarm_during_confirm_full_res_cancels_lock_and_alerts(tmp_path: Path) -> None:
+    """QA-001: Disarming mid-confirm_full_res must never snapshot, lock, or alert."""
+    entered_confirm = threading.Event()
+    allow_confirm_return = threading.Event()
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _SlowConfirmRecognizer:
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return unknown_analysis
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            entered_confirm.set()
+            allow_confirm_return.wait(timeout=5.0)
+            return True, False
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("locked")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True, error="")
+
+    snaps_dir = tmp_path / "snaps"
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01),
+        recognizer=_SlowConfirmRecognizer(),  # type: ignore[arg-type]
+        locker=_SpyLocker(),
+        snapshot_store=SnapshotStore(snaps_dir),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert entered_confirm.wait(timeout=3.0)
+        engine.disarm()
+        allow_confirm_return.set()
+        time.sleep(0.15)
+        assert lock_calls == []
+        assert alert_calls == []
+        assert not snaps_dir.exists() or list(snaps_dir.iterdir()) == []
+    finally:
+        allow_confirm_return.set()
+        engine.stop()

@@ -127,3 +127,40 @@ def test_still_unknown_at_full_res_handles_intruder_owner_phantom_and_shoulder_s
     )
     assert r_both.still_unknown_at_full_res(frame, known, 0.55, require_no_owner=True) is False
     assert r_both.still_unknown_at_full_res(frame, known, 0.55, require_no_owner=False) is True
+
+
+@pytest.mark.parametrize(
+    "bad_scale",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -0.5, 1.5, True],
+)
+def test_recognizer_rejects_invalid_detect_scale(bad_scale: object) -> None:
+    """QA-006: detect_scale must reject NaN, inf, bool, <=0, and >1."""
+    with pytest.raises(ValueError, match="detect_scale"):
+        FaceRecognizer(detect_scale=bad_scale)  # type: ignore[arg-type]
+
+
+def test_analyze_frame_and_confirm_full_res_use_consistent_strict_lt_tolerance() -> None:
+    """Carryover #2: min_dist < tolerance consistently without calling compare_faces."""
+    boundary_vec = np.zeros(128, dtype=np.float64)
+    boundary_vec[0] = 0.55  # Distance to origin is exactly 0.55 == tolerance.
+    known = np.zeros((1, 128), dtype=np.float64)
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+    class _DistanceOnlyBackend:
+        def face_locations(self, rgb, model="hog"):
+            return [(0, 10, 10, 0)]
+
+        def face_encodings(self, rgb, locations):
+            return [boundary_vec]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+        def compare_faces(self, *args, **kwargs):
+            raise AssertionError("analyze_frame must derive is_known from face_distance directly")
+
+    rec = FaceRecognizer(backend=_DistanceOnlyBackend(), detect_scale=1.0)
+    analysis = rec.analyze_frame(frame, known, tolerance=0.55)
+    assert analysis.owner_present is False
+    assert analysis.unknown_present is True
+    assert rec.confirm_full_res(frame, known, tolerance=0.55) == (True, False)

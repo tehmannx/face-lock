@@ -86,34 +86,45 @@ def _default_dotenv_candidates() -> list[Path]:
 def load_dotenv(env_path: Path | None = None) -> Path | None:
     """Load allowlisted Telegram keys from ``.env`` into ``os.environ`` without overriding.
 
+    Iterates across all existing candidate ``.env`` files in priority order (repo ``.env``
+    first, then ``~/.face_lock/.env``), skipping empty values and only setting keys not
+    already populated with a non-whitespace value in ``os.environ``.
+
     Security: only keys in ``DOTENV_ALLOWED_KEYS`` (``FACEGUARD_TG_TOKEN`` and
     ``FACEGUARD_TG_CHAT_ID``) are ever loaded. Arbitrary environment variables
     (e.g. ``LD_PRELOAD``, ``PYTHONPATH``, ``HTTPS_PROXY``) are ignored.
     Unreadable or non-UTF8 files are skipped cleanly without crashing startup.
     """
     candidates = [env_path] if env_path is not None else _default_dotenv_candidates()
+    first_loaded: Path | None = None
 
-    target = next((candidate for candidate in candidates if candidate.is_file()), None)
-    if target is None:
-        return None
-
-    try:
-        content = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("Ignoring unreadable .env file %s: %s", target, exc)
-        return None
-
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for target in candidates:
+        if not target.is_file():
             continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if key not in DOTENV_ALLOWED_KEYS:
+        try:
+            content = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Ignoring unreadable .env file %s: %s", target, exc)
             continue
-        val = val.strip().strip('"').strip("'")
-        os.environ.setdefault(key, val)
-    return target
+
+        if first_loaded is None:
+            first_loaded = target
+
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            if key not in DOTENV_ALLOWED_KEYS:
+                continue
+            val = val.strip().strip('"').strip("'")
+            if not val:
+                continue
+            if not os.environ.get(key, "").strip():
+                os.environ[key] = val
+
+    return first_loaded
 
 
 def _check_float(

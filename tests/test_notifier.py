@@ -19,9 +19,11 @@ class _FakeResponse:
     def __init__(self, status: int = 200, body: bytes = b'{"ok": true}') -> None:
         self.status = status
         self._body = body
+        self.read_sizes: list[int] = []
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return self._body[:size] if size >= 0 else self._body
 
     def __enter__(self) -> _FakeResponse:
         return self
@@ -161,3 +163,33 @@ def test_redact_token_strips_generic_bot_urls_without_explicit_token() -> None:
     assert "112233445" not in cleaned
     assert "AABBccDD_eeFF" not in cleaned
     assert "api.telegram.org/bot[REDACTED]/sendPhoto" in cleaned
+
+
+def test_response_read_capped_at_64kib_and_http_error_closed() -> None:
+    """QA-004 + carryover #3: cap response.read(65_536) and close HTTPError in finally."""
+    resp = _FakeResponse(status=200, body=b'{"ok": true}')
+    notifier = TelegramNotifier(SECRET_TOKEN, "424242", urlopen=lambda req, timeout=15.0: resp)
+    assert notifier.send_test_alert().sent is True
+    assert resp.read_sizes == [65_536]
+
+    closed_flag = False
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self) -> None:
+            nonlocal closed_flag
+            closed_flag = True
+            super().close()
+
+    def raise_tracked(req, timeout=15.0):
+        raise _TrackedHTTPError(
+            url=f"https://api.telegram.org/bot{SECRET_TOKEN}/sendMessage",
+            code=500,
+            msg="Server Error",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(b""),
+        )
+
+    notifier_err = TelegramNotifier(SECRET_TOKEN, "424242", urlopen=raise_tracked)
+    res = notifier_err.send_test_alert()
+    assert res.sent is False
+    assert closed_flag is True

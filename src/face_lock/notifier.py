@@ -82,7 +82,7 @@ class TelegramNotifier:
         try:
             with self._urlopen(req, timeout=self._timeout) as response:
                 status = getattr(response, "status", 200)
-                raw_body = response.read() if hasattr(response, "read") else b""
+                raw_body = response.read(65_536) if hasattr(response, "read") else b""
                 if status >= 400:
                     msg = redact_token(f"Telegram API returned HTTP {status}", self._token)
                     logger.warning("Telegram notification failed: %s", msg)
@@ -99,7 +99,10 @@ class TelegramNotifier:
                         pass
                 return NotificationResult(sent=True)
         except urllib.error.HTTPError as exc:
-            detail = f"HTTP {exc.code}: {exc.reason} ({exc.geturl() or ''})"
+            try:
+                detail = f"HTTP {exc.code}: {exc.reason} ({exc.geturl() or ''})"
+            finally:
+                exc.close()
             msg = redact_token(detail, self._token)
             logger.warning("Telegram HTTP error: %s", msg)
             return NotificationResult(sent=False, error=msg)

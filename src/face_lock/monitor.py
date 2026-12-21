@@ -446,6 +446,7 @@ class MonitorEngine:
         walk_away_seconds: float | None = None,
         streak_limit: int | None = None,
         shoulder_surf_streak: int | None = None,
+        lock_cooldown: float | None = None,
         mode: GuardMode | None = None,
     ) -> None:
         """Atomically validate and apply runtime sensitivity/mode parameters."""
@@ -461,6 +462,8 @@ class MonitorEngine:
                 updates["streak_limit"] = streak_limit
             if shoulder_surf_streak is not None:
                 updates["shoulder_surf_streak"] = shoulder_surf_streak
+            if lock_cooldown is not None:
+                updates["lock_cooldown"] = lock_cooldown
             if mode is not None:
                 if not isinstance(mode, GuardMode):
                     raise ConfigError(f"mode must be a GuardMode, got {mode!r}")
@@ -474,6 +477,22 @@ class MonitorEngine:
             sm_config = candidate.to_state_machine_config()
             self._sm.update_config(sm_config, self._clock())
             self._config = candidate
+
+    def update_encodings(self, known_encodings: np.ndarray) -> None:
+        """Atomically replace known owner face encodings (e.g., after UI re-enrollment)."""
+        validated = validate_encodings_array(known_encodings)
+        with self._lock:
+            self._known_encodings = validated
+        self._emit(
+            "encodings_updated",
+            f"Loaded {int(validated.shape[0])} face encodings.",
+            encodings_count=int(validated.shape[0]),
+        )
+
+    def update_notifier(self, notifier: TelegramNotifier) -> None:
+        """Atomically replace the active Telegram notifier."""
+        with self._lock:
+            self._notifier = notifier
 
     def get_status(self) -> MonitorStatus:
         """Return an immutable snapshot of current engine status."""
@@ -584,7 +603,12 @@ class MonitorEngine:
                 return False
         return False
 
-    def _handle_lock_action(self, action: LockAction, clean_frame: np.ndarray) -> bool:
+    def _handle_lock_action(
+        self,
+        action: LockAction,
+        clean_frame: np.ndarray,
+        stop_event: threading.Event,
+    ) -> bool:
         """Confirm full-res (when needed), save snapshot, lock FIRST, then alert Telegram."""
         with self._lock:
             tolerance = self._config.tolerance
@@ -636,6 +660,14 @@ class MonitorEngine:
                 )
                 return False
 
+        # Re-verify state right before locking/snapshotting so disarming or stopping
+        # while confirm_full_res() was running never locks the screen or sends alerts.
+        with self._lock:
+            if stop_event.is_set() or self._sm.state != EngineState.ARMED:
+                self._sm.cancel_pending_lock(self._clock(), owner_recognized=False)
+                return False
+            notifier = self._notifier
+
         snap_path: Path | None = None
         if action.capture_snapshot:
             try:
@@ -680,8 +712,8 @@ class MonitorEngine:
                 error=lock_result.error,
             )
 
-        if action.send_alert and snap_path is not None and self._notifier.is_configured:
-            notif = self._notifier.send_intruder_alert(snap_path, reason=action.reason)
+        if action.send_alert and snap_path is not None and notifier.is_configured:
+            notif = notifier.send_intruder_alert(snap_path, reason=action.reason)
             if notif.sent:
                 self._emit("alert_sent", "Telegram alert sent.", reason=action.reason)
             else:
@@ -801,7 +833,7 @@ class MonitorEngine:
                     self._latest_frame = preview
 
                 if transition.action is not None:
-                    locked = self._handle_lock_action(transition.action, clean_frame)
+                    locked = self._handle_lock_action(transition.action, clean_frame, stop_event)
                     if locked and not stop_event.is_set():
                         # Pause camera cleanly during lock and reopen capture on unlock
                         # (NO os.execv, so Milestone 3's web UI + tray stay alive).

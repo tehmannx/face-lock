@@ -166,3 +166,16 @@ def test_cli_streak_override_applies_to_shoulder_surf_and_banner() -> None:
         cfg_walk, locker_name="linux", encodings_count=2, telegram_configured=False
     )
     assert "Walk-away timeout: 45.0s" in banner_walk
+
+
+def test_cli_reset_directory_returns_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """QA-005: --reset pointing at a directory prints a clean stderr error and returns 1."""
+    bad_dir = tmp_path / "encodings_dir"
+    bad_dir.mkdir()
+    rc = cli.main(["--reset", "--encodings", str(bad_dir)])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "ERROR:" in captured.err
+    assert "directory" in captured.err

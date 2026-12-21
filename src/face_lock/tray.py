@@ -1,0 +1,229 @@
+"""Programmatic Pillow tray icon renderer and pystray system-tray integration."""
+
+from __future__ import annotations
+
+import logging
+import webbrowser
+from collections.abc import Callable
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+from face_lock.state_machine import GuardMode
+from face_lock.web.controller import ControllerError, FaceLockController
+
+logger = logging.getLogger(__name__)
+
+TRAY_COLORS: dict[str, tuple[int, int, int, int]] = {
+    "armed": (16, 185, 129, 255),       # Emerald
+    "locked": (16, 185, 129, 255),      # Emerald
+    "disarmed": (100, 116, 139, 255),   # Slate
+    "enrolling": (59, 130, 246, 255),   # Blue
+    "camera_error": (239, 68, 68, 255), # Red
+    "alert": (245, 158, 11, 255),       # Amber
+}
+
+MODE_DISPLAY_NAMES: tuple[tuple[GuardMode, str], ...] = (
+    (GuardMode.INTRUDER_GUARD, "Intruder Guard"),
+    (GuardMode.SHOULDER_SURF, "Shoulder-Surf Shield"),
+    (GuardMode.WALK_AWAY, "Walk-Away Auto-Lock"),
+)
+
+
+def render_tray_icon(state: str = "disarmed", *, size: int = 64) -> Image.Image:
+    """Render a crisp 64x64 RGBA Pillow tray icon with zero external asset files."""
+    if size < 16:
+        raise ValueError(f"Icon size must be >= 16, got {size!r}")
+
+    accent = TRAY_COLORS.get(state, TRAY_COLORS["disarmed"])
+    bg_dark = (15, 23, 42, 255)
+    ring_dark = (30, 41, 59, 255)
+    white = (248, 250, 252, 255)
+
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    pad = max(2, size // 16)
+    # Outer dark rounded badge with state-colored ring
+    draw.rounded_rectangle(
+        [pad, pad, size - pad - 1, size - pad - 1],
+        radius=size // 4,
+        fill=bg_dark,
+        outline=accent,
+        width=max(2, size // 14),
+    )
+
+    # Inner lock shackle + body silhouette
+    cx = size // 2
+    shackle_r = size // 6
+    shackle_top = int(size * 0.24)
+    shackle_bottom = int(size * 0.50)
+    draw.arc(
+        [cx - shackle_r, shackle_top, cx + shackle_r, shackle_bottom],
+        start=180,
+        end=0,
+        fill=white,
+        width=max(2, size // 16),
+    )
+
+    body_w = int(size * 0.44)
+    body_h = int(size * 0.30)
+    body_x0 = cx - body_w // 2
+    body_y0 = int(size * 0.44)
+    draw.rounded_rectangle(
+        [body_x0, body_y0, body_x0 + body_w, body_y0 + body_h],
+        radius=max(2, size // 16),
+        fill=accent,
+        outline=ring_dark,
+        width=1,
+    )
+
+    # Keyhole dot
+    dot_r = max(2, size // 18)
+    dot_cy = body_y0 + body_h // 2
+    draw.ellipse(
+        [cx - dot_r, dot_cy - dot_r, cx + dot_r, dot_cy + dot_r],
+        fill=bg_dark,
+    )
+
+    return img
+
+
+class FaceLockTray:
+    """Manages the cross-platform ``pystray`` system tray icon and menu."""
+
+    def __init__(
+        self,
+        controller: FaceLockController,
+        dashboard_url: str,
+        *,
+        on_quit: Callable[[], None] | None = None,
+        open_url: Callable[[str], Any] | None = None,
+        pystray_module: Any = None,
+    ) -> None:
+        self._controller = controller
+        self._dashboard_url = dashboard_url
+        self._on_quit = on_quit
+        self._open_url = webbrowser.open if open_url is None else open_url
+        self._pystray = pystray_module
+        self._icon: Any = None
+
+    def _load_pystray(self) -> Any:
+        if self._pystray is not None:
+            return self._pystray
+        import pystray
+
+        self._pystray = pystray
+        return pystray
+
+    # ------------------------------------------------------------------
+    # Menu callbacks (publicly testable)
+    # ------------------------------------------------------------------
+
+    def status_label(self) -> str:
+        st = self._controller.get_status()
+        state = str(st.get("state", "disarmed")).replace("_", " ").title()
+        return f"FaceLock — {state}"
+
+    def toggle_arm_label(self) -> str:
+        st = self._controller.get_status()
+        return "Disarm" if st.get("armed") else "Arm Guard"
+
+    def handle_open_dashboard(self, _icon: Any = None, _item: Any = None) -> None:
+        try:
+            self._open_url(self._dashboard_url)
+        except Exception:
+            logger.exception("Failed to open dashboard URL %s", self._dashboard_url)
+
+    def handle_toggle_arm(self, _icon: Any = None, _item: Any = None) -> None:
+        st = self._controller.get_status()
+        try:
+            if st.get("armed"):
+                self._controller.disarm()
+            else:
+                self._controller.arm()
+        except ControllerError as exc:
+            logger.warning("Tray arm/disarm action declined: %s", exc)
+            # If not enrolled yet, open the dashboard so the user can enroll.
+            self.handle_open_dashboard()
+        finally:
+            self.refresh()
+
+    def handle_select_mode(self, mode: GuardMode) -> None:
+        try:
+            self._controller.set_mode(mode.value)
+        except Exception:
+            logger.exception("Tray failed to switch mode to %s", mode.value)
+        finally:
+            self.refresh()
+
+    def is_mode_selected(self, mode: GuardMode) -> bool:
+        return self._controller.get_status().get("mode") == mode.value
+
+    def handle_quit(self, icon: Any = None, _item: Any = None) -> None:
+        target = icon if icon is not None else self._icon
+        if target is not None:
+            try:
+                target.stop()
+            except Exception:
+                logger.debug("Ignoring error while stopping tray icon.", exc_info=True)
+        if self._on_quit is not None:
+            self._on_quit()
+
+    def build_menu(self) -> Any:
+        pystray = self._load_pystray()
+        mode_items = [
+            pystray.MenuItem(
+                label,
+                lambda _icon, _item, m=mode: self.handle_select_mode(m),
+                checked=lambda _item, m=mode: self.is_mode_selected(m),
+                radio=True,
+            )
+            for mode, label in MODE_DISPLAY_NAMES
+        ]
+        return pystray.Menu(
+            pystray.MenuItem(lambda _item: self.status_label(), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Open Dashboard", self.handle_open_dashboard, default=True),
+            pystray.MenuItem(lambda _item: self.toggle_arm_label(), self.handle_toggle_arm),
+            pystray.MenuItem("Mode", pystray.Menu(*mode_items)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", self.handle_quit),
+        )
+
+    def build_icon(self) -> Any:
+        pystray = self._load_pystray()
+        state = str(self._controller.get_status().get("state", "disarmed"))
+        self._icon = pystray.Icon(
+            "face-lock",
+            render_tray_icon(state),
+            "FaceLock",
+            menu=self.build_menu(),
+        )
+        return self._icon
+
+    def refresh(self) -> None:
+        """Update the tray icon image and menu labels to match controller state."""
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            state = str(self._controller.get_status().get("state", "disarmed"))
+            icon.icon = render_tray_icon(state)
+            if hasattr(icon, "update_menu"):
+                icon.update_menu()
+        except Exception:
+            logger.debug("Tray refresh skipped.", exc_info=True)
+
+    def run(self) -> None:
+        """Start the system tray event loop (blocks until stopped)."""
+        icon = self.build_icon()
+        icon.run()
+
+    def stop(self) -> None:
+        icon = self._icon
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                logger.debug("Ignoring error while stopping tray.", exc_info=True)

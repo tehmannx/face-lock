@@ -93,11 +93,12 @@ class MacOSScreenLocker:
         and ``True`` while the camera remains blocked by the lock screen.
         """
         idx = self._camera_index if camera_index is None else camera_index
+        probe_timeout = min(self._timeout, 4.0)
         try:
             proc = subprocess.run(
                 [sys.executable, "-c", _MACOS_CAMERA_PROBE, str(idx)],
                 capture_output=True,
-                timeout=10,
+                timeout=probe_timeout,
                 check=False,
                 shell=False,
             )

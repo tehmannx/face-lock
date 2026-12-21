@@ -59,7 +59,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
    https://api.telegram.org/bot<TOKEN>/getUpdates
    ```
    Look for `"chat":{"id": <YOUR_CHAT_ID>}`.
-4. Edit `.env` (created from `.env.example` by `install.sh`, or copy `.env.example` to `.env`):
+4. Copy `.env.example` to `.env` and edit it:
    ```
    FACEGUARD_TG_TOKEN="123456789:ABCdef..."
    FACEGUARD_TG_CHAT_ID="123456789"
