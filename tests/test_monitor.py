@@ -342,7 +342,7 @@ def test_walk_away_locks_without_snapshot_or_telegram_alert(tmp_path: Path) -> N
         # Advance deterministic clock past walk_away_seconds.
         now_value[0] = 31.0
         assert lock_called.wait(timeout=3.0)
-        assert engine.get_status().last_lock_reason == "walk_away"
+        assert _wait_until(lambda: engine.get_status().last_lock_reason == "walk_away")
     finally:
         engine.stop()
 
@@ -632,3 +632,416 @@ def test_full_res_confirmation_exception_does_not_crash_monitor_loop(tmp_path: P
         assert engine.get_status().running is True
     finally:
         engine.stop()
+
+
+def test_disarm_during_confirm_full_res_cancels_lock_and_alerts(tmp_path: Path) -> None:
+    """QA-001: Disarming mid-confirm_full_res must never snapshot, lock, or alert."""
+    entered_confirm = threading.Event()
+    allow_confirm_return = threading.Event()
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _SlowConfirmRecognizer:
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return unknown_analysis
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            entered_confirm.set()
+            allow_confirm_return.wait(timeout=5.0)
+            return True, False
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("locked")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True, error="")
+
+    snaps_dir = tmp_path / "snaps"
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01),
+        recognizer=_SlowConfirmRecognizer(),  # type: ignore[arg-type]
+        locker=_SpyLocker(),
+        snapshot_store=SnapshotStore(snaps_dir),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert entered_confirm.wait(timeout=3.0)
+        engine.disarm()
+        allow_confirm_return.set()
+        time.sleep(0.15)
+        assert lock_calls == []
+        assert alert_calls == []
+        assert not snaps_dir.exists() or list(snaps_dir.iterdir()) == []
+    finally:
+        allow_confirm_return.set()
+        engine.stop()
+
+
+def test_intruder_guard_full_res_owner_rescue_aborts_lock_and_refreshes_owner_grace(
+    tmp_path: Path,
+) -> None:
+    """In INTRUDER_GUARD, recognizing owner at full res aborts lock and refreshes owner_grace."""
+    now_value = [100.0]
+    cancelled_events: list[MonitorEvent] = []
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    unknown_downscaled = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.7),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _OwnerRescuedRecognizer:
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return unknown_downscaled
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            # Full-res recognizes the owner alongside an unknown face:
+            # - INTRUDER_GUARD (require_no_owner=True) -> owner rescue!
+            # - SHOULDER_SURF (require_no_owner=False) -> still locks!
+            return (not require_no_owner), True
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("locked")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True)
+
+    snaps = SnapshotStore(tmp_path / "snaps")
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(mode=GuardMode.INTRUDER_GUARD, streak_limit=1, owner_grace=5.0, interval=0.01),
+        recognizer=_OwnerRescuedRecognizer(),  # type: ignore[arg-type]
+        locker=_SpyLocker(),
+        snapshot_store=snaps,
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        clock=lambda: now_value[0],
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        on_event=lambda ev: cancelled_events.append(ev) if ev.kind == "lock_cancelled" else None,
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert _wait_until(lambda: len(cancelled_events) >= 1)
+        assert cancelled_events[0].details.get("owner_recognized") is True
+        assert engine.last_owner_seen == 100.0
+        assert engine.get_status().unknown_streak == 0
+        # Zero-cost cached detections are available alongside the clean frame.
+        frame, dets = engine.get_latest_frame_and_detections()
+        assert frame is not None
+        assert dets == (((10, 40, 40, 10), False),)
+    finally:
+        engine.stop()
+
+    assert lock_calls == []
+    assert alert_calls == []
+    assert snaps.list_snapshots() == []
+
+    # Now verify SHOULDER_SURF still locks immediately when both owner and unknown are present!
+    surf_locked = threading.Event()
+
+    class _SurfLocker(_SpyLocker):
+        def lock(self) -> LockResult:
+            surf_locked.set()
+            return super().lock()
+
+    surf_engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(
+            mode=GuardMode.SHOULDER_SURF,
+            shoulder_surf_streak=1,
+            interval=0.01,
+            lock_cooldown=60.0,
+        ),
+        recognizer=_OwnerRescuedRecognizer(),  # type: ignore[arg-type]
+        locker=_SurfLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "surf_snaps"),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(0.2),
+        annotate_preview=False,
+    )
+    surf_engine.start(armed=True)
+    try:
+        assert surf_locked.wait(timeout=3.0)
+        assert _wait_until(lambda: surf_engine.get_status().last_lock_reason == "shoulder_surf")
+    finally:
+        surf_engine.stop()
+
+
+def test_monitor_clahe_full_res_rescue_aborts_intruder_guard_while_shoulder_surf_locks(
+    tmp_path: Path,
+) -> None:
+    """Real FaceRecognizer CLAHE rescue aborts backlit INTRUDER_GUARD lock & keeps snapshots raw."""
+    from face_lock.recognizer import FaceRecognizer
+
+    now_value = [250.0]
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+
+    # Backlit low-contrast 100x100 frame.
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    backlit_frame = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+    phone_box = (5, 35, 35, 5)
+    owner_box = (55, 95, 95, 55)
+
+    class _BacklitCam:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, backlit_frame.copy()
+
+        def release(self) -> None:
+            self.released = True
+
+    class _FullResOnlyClaheBackend:
+        """Downscaled frame misses owner; full-res CLAHE rescues owner."""
+
+        def face_locations(self, rgb, model="hog"):
+            # Downscaled (50x50) -> only sees unknown phone face even after CLAHE.
+            if rgb.shape[0] < 80:
+                return [(2, 18, 18, 2)]
+            # Full-res (100x100): raw misses owner; CLAHE-enhanced sees owner too!
+            if float(rgb.std()) <= 8.0:
+                return [phone_box]
+            return [phone_box, owner_box]
+
+        def face_encodings(self, rgb, locations):
+            return [owner_vec if loc == owner_box else intruder_vec for loc in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    cancelled: list[MonitorEvent] = []
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("lock")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True)
+
+    rec = FaceRecognizer(backend=_FullResOnlyClaheBackend(), detect_scale=0.5)
+    snaps = SnapshotStore(tmp_path / "snaps")
+    engine = MonitorEngine(
+        known,
+        AppConfig(mode=GuardMode.INTRUDER_GUARD, streak_limit=1, owner_grace=5.0, interval=0.01),
+        recognizer=rec,
+        locker=_SpyLocker(),
+        snapshot_store=snaps,
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        clock=lambda: now_value[0],
+        camera_factory=lambda _: _BacklitCam(),
+        on_event=lambda ev: cancelled.append(ev) if ev.kind == "lock_cancelled" else None,
+        annotate_preview=False,
+    )
+    engine.start(armed=True)
+    try:
+        assert _wait_until(lambda: len(cancelled) >= 1)
+        assert cancelled[0].details.get("owner_recognized") is True
+        assert engine.last_owner_seen == 250.0
+    finally:
+        engine.stop()
+
+    assert lock_calls == []
+    assert alert_calls == []
+    assert snaps.list_snapshots() == []
+
+    # SHOULDER_SURF must STILL lock and save the unenhanced raw frame!
+    surf_locked = threading.Event()
+    saved_frames: list[np.ndarray] = []
+
+    class _RawCaptureStore(SnapshotStore):
+        def save_frame(self, frame, *, now=None, encoder=None) -> Path:
+            saved_frames.append(frame.copy())
+            return self.save_jpeg_bytes(b"\xff\xd8RAW\xff\xd9", now=now)
+
+    class _SurfLocker(_SpyLocker):
+        def lock(self) -> LockResult:
+            surf_locked.set()
+            return super().lock()
+
+    surf_engine = MonitorEngine(
+        known,
+        AppConfig(
+            mode=GuardMode.SHOULDER_SURF,
+            shoulder_surf_streak=1,
+            interval=0.01,
+            lock_cooldown=60.0,
+        ),
+        recognizer=rec,
+        locker=_SurfLocker(),
+        snapshot_store=_RawCaptureStore(tmp_path / "surf_snaps"),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _BacklitCam(),
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(0.2),
+        annotate_preview=False,
+    )
+    surf_engine.start(armed=True)
+    try:
+        assert surf_locked.wait(timeout=3.0)
+    finally:
+        surf_engine.stop()
+
+    assert len(saved_frames) == 1
+    np.testing.assert_array_equal(saved_frames[0], backlit_frame)
+
+
+def test_on_event_callback_never_holds_engine_lock(tmp_path: Path) -> None:
+    """P1: MonitorEngine must never hold self._lock while invoking on_event callbacks."""
+    cameras_created: list[_FakeCamera] = []
+    seen_kinds: list[str] = []
+    lock_held_events: list[str] = []
+    saw_camera_error = threading.Event()
+    saw_recovery = threading.Event()
+    engine_ref: list[MonitorEngine] = []
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        # First camera fails reads (triggers CAMERA_ERROR), second succeeds (triggers recovery).
+        cam = _FakeCamera(opened=True, read_ok=len(cameras_created) >= 1)
+        cameras_created.append(cam)
+        return cam
+
+    def on_event(ev: MonitorEvent) -> None:
+        seen_kinds.append(ev.kind)
+        eng = engine_ref[0]
+        acquired_on_other_thread: list[bool] = []
+
+        def probe() -> None:
+            got = eng._lock.acquire(blocking=False)
+            acquired_on_other_thread.append(got)
+            if got:
+                eng._lock.release()
+            # Calling get_status() from another thread must also never deadlock.
+            _ = eng.get_status()
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        t.join(timeout=1.5)
+        if not acquired_on_other_thread or not acquired_on_other_thread[0]:
+            lock_held_events.append(ev.kind)
+
+        if ev.kind == "camera_error":
+            saw_camera_error.set()
+        if (
+            ev.kind == "state_changed"
+            and ev.details.get("old_state") == "camera_error"
+            and ev.details.get("new_state") == "armed"
+        ):
+            saw_recovery.set()
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    owner_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=True, min_distance=0.2),),
+        owner_present=True,
+        unknown_present=False,
+        face_count=1,
+    )
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(interval=0.01, camera_error_threshold=2),
+        recognizer=_FakeRecognizer(owner_analysis, full_res_confirm=(False, True)),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=camera_factory,
+        on_event=on_event,
+        annotate_preview=False,
+        camera_retry_backoff=0.05,
+    )
+    engine_ref.append(engine)
+
+    engine.start(armed=True)
+    try:
+        assert saw_camera_error.wait(timeout=3.0)
+        assert saw_recovery.wait(timeout=3.0)
+        engine.set_mode(GuardMode.SHOULDER_SURF)
+        engine.disarm()
+        engine.arm()
+    finally:
+        engine.stop(timeout=3.0)
+
+    assert lock_held_events == [], f"self._lock was held during on_event for: {lock_held_events}"
+    for required_kind in (
+        "state_changed",
+        "started",
+        "camera_error",
+        "mode_changed",
+        "disarmed",
+        "armed",
+        "stopped",
+    ):
+        assert required_kind in seen_kinds

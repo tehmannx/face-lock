@@ -19,6 +19,7 @@ from face_lock.config import (
     load_dotenv,
 )
 from face_lock.enrollment import run_cli_enrollment
+from face_lock.i18n import resolve_language
 from face_lock.lockers import UnsupportedPlatformError, get_screen_locker
 from face_lock.monitor import PREVIEW_WIDTH, MonitorEngine, MonitorEvent
 from face_lock.notifier import TelegramNotifier
@@ -104,6 +105,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Camera device index (default 0)",
+    )
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="Launch the local 127.0.0.1 web dashboard and system tray app",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Preferred localhost port for --ui mode (default 8765; auto-falls back if busy)",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not automatically open the browser when launching --ui",
+    )
+    parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="Disable the system tray icon in --ui mode",
     )
     parser.add_argument(
         "--config",
@@ -217,8 +239,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.ui:
+        from face_lock.app import run_ui_app
+
+        return run_ui_app(
+            port=args.port,
+            open_browser=not args.no_browser,
+            enable_tray=not args.no_tray,
+            config_path=args.config,
+            encodings_path=args.encodings,
+            snapshots_dir=args.snapshots_dir,
+            camera_override=args.camera,
+        )
+
     if args.reset:
-        removed = delete_encodings(args.encodings)
+        try:
+            removed = delete_encodings(args.encodings)
+        except (BiometricStorageError, OSError) as exc:
+            print(f"ERROR: Failed to delete encodings at {args.encodings}: {exc}", file=sys.stderr)
+            return 1
         if removed:
             print(f"Deleted {args.encodings}")
         else:
@@ -243,7 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if args.test_telegram:
-        notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+        notifier = TelegramNotifier(
+        config.telegram_token,
+        config.telegram_chat_id,
+        language=resolve_language(config.language),
+    )
         if not notifier.is_configured:
             print(
                 "ERROR: Telegram credentials not configured. Set FACEGUARD_TG_TOKEN and "
@@ -296,7 +339,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         directory=args.snapshots_dir,
         max_snapshots=config.max_snapshots,
     )
-    notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+    notifier = TelegramNotifier(
+        config.telegram_token,
+        config.telegram_chat_id,
+        language=resolve_language(config.language),
+    )
 
     engine = MonitorEngine(
         known_encodings,

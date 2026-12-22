@@ -179,7 +179,9 @@ class TestLinuxScreenLocker:
         def fake_run(cmd, **kwargs):
             assert kwargs["shell"] is False
             called_cmds.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, next(outputs), b"")
+            if cmd[0] == "loginctl":
+                return subprocess.CompletedProcess(cmd, 0, next(outputs), b"")
+            raise FileNotFoundError(cmd[0])
 
         monkeypatch.setenv("XDG_SESSION_ID", "42")
         monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_run)
@@ -187,9 +189,21 @@ class TestLinuxScreenLocker:
         locker = LinuxScreenLocker()
         assert locker.is_screen_locked() is True
         assert locker.is_screen_locked() is False
-        assert called_cmds == [
-            ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"],
-            ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"],
+        assert called_cmds[0] == [
+            "loginctl",
+            "show-session",
+            "42",
+            "-p",
+            "LockedHint",
+            "--value",
+        ]
+        assert called_cmds[1] == [
+            "loginctl",
+            "show-session",
+            "42",
+            "-p",
+            "LockedHint",
+            "--value",
         ]
 
     def test_is_screen_locked_falls_back_to_gnome_and_dbus_never_xdg(
@@ -207,6 +221,8 @@ class TestLinuxScreenLocker:
                 raise FileNotFoundError("loginctl")
             if cmd == ["gnome-screensaver-command", "-q"]:
                 return subprocess.CompletedProcess(cmd, 0, b"The screensaver is inactive\n", b"")
+            if cmd[0] == "dbus-send":
+                raise FileNotFoundError("dbus-send")
             raise AssertionError(f"Unexpected cmd: {cmd}")
 
         monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_gnome)
@@ -250,6 +266,24 @@ class TestLinuxScreenLocker:
         monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_all_fail)
         assert LinuxScreenLocker().is_screen_locked() is None
         assert "xdg-screensaver" not in seen_bins
+
+    def test_linux_loginctl_no_still_checks_fallback_screensavers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Carryover #1: loginctl LockedHint=no must not short-circuit fallback probes."""
+        probed: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            probed.append(cmd[0])
+            if cmd[0] == "loginctl":
+                return subprocess.CompletedProcess(cmd, 0, b"no\n", b"")
+            if cmd[0] == "gnome-screensaver-command":
+                return subprocess.CompletedProcess(cmd, 0, b"The screensaver is active\n", b"")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_run)
+        assert LinuxScreenLocker().is_screen_locked() is True
+        assert probed == ["loginctl", "gnome-screensaver-command"]
 
 
 class TestMacOSScreenLocker:
@@ -314,11 +348,12 @@ class TestMacOSScreenLocker:
 
         def fake_run(cmd, **kwargs):
             assert kwargs["shell"] is False
+            assert kwargs["timeout"] <= 4.0
             assert cmd[1] == "-c"
             assert cmd[3] == "2"
             return subprocess.CompletedProcess(cmd, next(return_codes), b"", b"")
 
         monkeypatch.setattr("face_lock.lockers.macos.subprocess.run", fake_run)
-        locker = MacOSScreenLocker()
+        locker = MacOSScreenLocker(timeout=10.0)
         assert locker.is_screen_locked(camera_index=2) is True
         assert locker.is_screen_locked(camera_index=2) is False

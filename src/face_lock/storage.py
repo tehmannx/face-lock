@@ -150,7 +150,10 @@ def load_encodings(
 
 def delete_encodings(path: Path = DEFAULT_ENCODINGS_PATH) -> bool:
     """Delete the saved ``.npz`` encodings file if it exists. Returns True if removed."""
-    if not path.exists():
+    if path.is_dir():
+        raise BiometricStorageError(f"Biometric storage path is a directory: {path}")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
         return False
-    os.unlink(path)
     return True

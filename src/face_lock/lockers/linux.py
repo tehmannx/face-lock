@@ -77,6 +77,7 @@ class LinuxScreenLocker:
 
     def is_screen_locked(self) -> bool | None:
         """Query Linux desktop lock state via loginctl, gnome-screensaver, or D-Bus."""
+        saw_unlocked = False
         session_id = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
         hint = self._run_probe(
             ["loginctl", "show-session", session_id, "-p", "LockedHint", "--value"]
@@ -84,14 +85,14 @@ class LinuxScreenLocker:
         if hint == "yes":
             return True
         if hint == "no":
-            return False
+            saw_unlocked = True
 
         gnome_status = self._run_probe(["gnome-screensaver-command", "-q"])
         if gnome_status is not None:
-            if "is inactive" in gnome_status:
-                return False
             if "is active" in gnome_status:
                 return True
+            if "is inactive" in gnome_status:
+                saw_unlocked = True
 
         dbus_probes = (
             (
@@ -120,6 +121,6 @@ class LinuxScreenLocker:
                 if "boolean true" in reply:
                     return True
                 if "boolean false" in reply:
-                    return False
+                    saw_unlocked = True
 
-        return None
+        return False if saw_unlocked else None

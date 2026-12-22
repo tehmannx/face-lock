@@ -1,6 +1,6 @@
 # FaceLock (formerly FaceGuard)
 
-Local, free, privacy-first webcam screen locker CLI for Windows, Linux, and macOS. Locks your screen when an unrecognized face appears (or when you walk away) — face detection and recognition run 100% locally with no cloud or subscription.
+Local, free, privacy-first webcam screen locker (local `127.0.0.1` web dashboard, system tray, and CLI) for Windows, Linux, and macOS. Locks your screen when an unrecognized face appears (or when you walk away) — face detection and recognition run 100% locally with no cloud or subscription.
 
 ## Requirements
 
@@ -16,20 +16,23 @@ Install from source using pre-compiled `dlib-bin` wheels (zero C++ / CMake compi
 python3 -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 
-# 1. Install binary-safe dependencies (dlib-bin, face-recognition-models, setuptools<81, opencv-python, numpy, Pillow)
+# 1. Install binary-safe dependencies (dlib-bin, face-recognition-models, setuptools<81, opencv-python, numpy, Pillow, pystray)
 pip install -e .
 
 # 2. Install face_recognition without transitive deps so pip does not compile source-only dlib
 pip install --no-deps face_recognition
 
-# 3. Enroll your face (strict single-face capture)
-face-lock --enroll          # or: python3 faceguard.py --enroll
+# 3. Launch the local 127.0.0.1 dark-mode dashboard + system tray (guided 3-angle enrollment, mode picker, Telegram test)
+face-lock-ui                # or: face-lock --ui
 
-# 4. Start monitoring
+# Or use the CLI directly:
+face-lock --enroll          # or: python3 faceguard.py --enroll
 face-lock                   # or: python3 faceguard.py
 ```
 
-During enrollment, make sure **only your face** is in frame (frames with 0 or >1 faces are rejected so bystanders cannot be enrolled), look at the camera, and press **Space** to capture from several angles (6–10 shots recommended). Press **Q** when done.
+In the local web dashboard (`http://127.0.0.1:8765`, bound strictly to loopback), use **Enroll Face** for guided 3-angle capture (front, left, right), switch modes or sensitivity live, configure Telegram alerts with one-click test delivery, and control protection from the system tray icon.
+
+During CLI enrollment, make sure **only your face** is in frame (frames with 0 or >1 faces are rejected so bystanders cannot be enrolled), look at the camera, and press **Space** to capture from several angles (6–10 shots recommended). Press **Q** when done.
 
 While monitoring, press **Q** in the preview window or **Ctrl+C** in the terminal to stop.
 
@@ -37,6 +40,10 @@ While monitoring, press **Q** in the preview window or **Ctrl+C** in the termina
 
 | Flag | Default | Description |
 |---|---|---|
+| `--ui` | off | Launch the local `127.0.0.1` dark-mode web dashboard and system tray (equivalent to `face-lock-ui`) |
+| `--port INT` | `8765` | Preferred localhost port for `--ui` / `face-lock-ui` (falls back to an ephemeral port if busy) |
+| `--no-browser` | off | Do not automatically open the dashboard in a browser when launching `--ui` / `face-lock-ui` |
+| `--no-tray` | off | Run `--ui` / `face-lock-ui` without the system tray icon (headless / terminal mode) |
 | `--mode MODE` | `intruder_guard` | Protection mode: `intruder_guard`, `shoulder_surf`, or `walk_away` |
 | `--walk-away-seconds FLOAT` | `30.0` | Seconds of owner absence before auto-lock in `walk_away` mode |
 | `--enroll` | — | Enroll or re-enroll your face (strict single-face validation; saves `.npz`) |
@@ -59,7 +66,7 @@ Optionally receive a photo of the intruder on your phone each time the screen lo
    https://api.telegram.org/bot<TOKEN>/getUpdates
    ```
    Look for `"chat":{"id": <YOUR_CHAT_ID>}`.
-4. Edit `.env` (created from `.env.example` by `install.sh`, or copy `.env.example` to `.env`):
+4. Copy `.env.example` to `.env` and edit it:
    ```
    FACEGUARD_TG_TOKEN="123456789:ABCdef..."
    FACEGUARD_TG_CHAT_ID="123456789"

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from face_lock.i18n import SUPPORTED_LANGUAGES
 from face_lock.state_machine import GuardMode, StateMachineConfig
 
 logger = logging.getLogger(__name__)
@@ -86,34 +87,45 @@ def _default_dotenv_candidates() -> list[Path]:
 def load_dotenv(env_path: Path | None = None) -> Path | None:
     """Load allowlisted Telegram keys from ``.env`` into ``os.environ`` without overriding.
 
+    Iterates across all existing candidate ``.env`` files in priority order (repo ``.env``
+    first, then ``~/.face_lock/.env``), skipping empty values and only setting keys not
+    already populated with a non-whitespace value in ``os.environ``.
+
     Security: only keys in ``DOTENV_ALLOWED_KEYS`` (``FACEGUARD_TG_TOKEN`` and
     ``FACEGUARD_TG_CHAT_ID``) are ever loaded. Arbitrary environment variables
     (e.g. ``LD_PRELOAD``, ``PYTHONPATH``, ``HTTPS_PROXY``) are ignored.
     Unreadable or non-UTF8 files are skipped cleanly without crashing startup.
     """
     candidates = [env_path] if env_path is not None else _default_dotenv_candidates()
+    first_loaded: Path | None = None
 
-    target = next((candidate for candidate in candidates if candidate.is_file()), None)
-    if target is None:
-        return None
-
-    try:
-        content = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("Ignoring unreadable .env file %s: %s", target, exc)
-        return None
-
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for target in candidates:
+        if not target.is_file():
             continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if key not in DOTENV_ALLOWED_KEYS:
+        try:
+            content = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Ignoring unreadable .env file %s: %s", target, exc)
             continue
-        val = val.strip().strip('"').strip("'")
-        os.environ.setdefault(key, val)
-    return target
+
+        if first_loaded is None:
+            first_loaded = target
+
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            if key not in DOTENV_ALLOWED_KEYS:
+                continue
+            val = val.strip().strip('"').strip("'").strip()
+            if not val:
+                continue
+            if not os.environ.get(key, "").strip():
+                os.environ[key] = val
+
+    return first_loaded
 
 
 def _check_float(
@@ -137,9 +149,17 @@ def _check_float(
     return fval
 
 
-def _check_int(name: str, value: Any, *, minimum: int = 0) -> int:
+def _check_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ConfigError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} must be an integer in {minimum}..{maximum}, got {value!r}")
     return value
 
 
@@ -171,6 +191,7 @@ class AppConfig:
     max_snapshots: int = 50
     camera_index: int = 0
     show_preview: bool = True
+    language: str = "auto"
     telegram_token: str = ""
     telegram_chat_id: str = ""
 
@@ -203,8 +224,14 @@ class AppConfig:
             "camera_error_threshold", self.camera_error_threshold, minimum=1
         )
         self.max_snapshots = _check_int("max_snapshots", self.max_snapshots, minimum=1)
-        self.camera_index = _check_int("camera_index", self.camera_index, minimum=0)
+        self.camera_index = _check_int("camera_index", self.camera_index, minimum=0, maximum=15)
         self.show_preview = _check_bool("show_preview", self.show_preview)
+        self.language = _check_str("language", self.language).strip().lower()
+        if self.language not in ("auto", *SUPPORTED_LANGUAGES):
+            raise ConfigError(
+                f"Unsupported language {self.language!r}; expected 'auto' or one of "
+                f"{SUPPORTED_LANGUAGES}."
+            )
         self.telegram_token = _check_str("telegram_token", self.telegram_token).strip()
         self.telegram_chat_id = _check_str("telegram_chat_id", self.telegram_chat_id).strip()
 
@@ -238,6 +265,7 @@ class AppConfig:
             "max_snapshots": self.max_snapshots,
             "camera_index": self.camera_index,
             "show_preview": self.show_preview,
+            "language": self.language,
             "telegram_token": token_value,
             "telegram_chat_id": self.telegram_chat_id,
         }

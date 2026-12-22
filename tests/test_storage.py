@@ -217,3 +217,11 @@ def test_corrupted_compressed_npz_raises_biometric_storage_error(
     monkeypatch.setattr(storage.np, "load", lambda *a, **k: _UnsupportedCompressionArchive())
     with pytest.raises(BiometricStorageError):
         load_encodings(npz_path, legacy_path=None)
+
+
+def test_delete_encodings_rejects_directory(tmp_path: Path) -> None:
+    """QA-005: delete_encodings must raise BiometricStorageError if path is a directory."""
+    target_dir = tmp_path / "not_a_file"
+    target_dir.mkdir()
+    with pytest.raises(BiometricStorageError, match="directory"):
+        delete_encodings(target_dir)

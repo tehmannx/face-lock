@@ -214,3 +214,29 @@ def test_ensure_private_dir_secures_newly_created_parent_and_child(tmp_path: Pat
     if os.name == "posix":
         assert stat.S_IMODE(parent_dir.stat().st_mode) == 0o700
         assert stat.S_IMODE(snapshots_dir.stat().st_mode) == 0o700
+
+
+def test_load_dotenv_blank_repo_env_falls_back_to_user_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA-003: Blank values in repo .env must not mask real credentials in ~/.face_lock/.env."""
+    repo_env = tmp_path / "repo.env"
+    repo_env.write_text('FACEGUARD_TG_TOKEN="   "\nFACEGUARD_TG_CHAT_ID=\n', encoding="utf-8")
+
+    user_env = tmp_path / "user.env"
+    user_env.write_text(
+        'FACEGUARD_TG_TOKEN="real_user_token"\nFACEGUARD_TG_CHAT_ID="987654"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv(ENV_TG_TOKEN, raising=False)
+    monkeypatch.delenv(ENV_TG_CHAT_ID, raising=False)
+    monkeypatch.setattr(
+        config_mod,
+        "_default_dotenv_candidates",
+        lambda: [repo_env, user_env],
+    )
+
+    load_dotenv()
+    assert os.environ[ENV_TG_TOKEN] == "real_user_token"
+    assert os.environ[ENV_TG_CHAT_ID] == "987654"
