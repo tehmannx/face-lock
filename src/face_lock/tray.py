@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import logging
+import sys
+import threading
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -14,6 +18,94 @@ from face_lock.state_machine import GuardMode
 from face_lock.web.controller import ControllerError, FaceLockController
 
 logger = logging.getLogger(__name__)
+
+CTRL_C_EVENT: int = 0
+CTRL_BREAK_EVENT: int = 1
+CTRL_CLOSE_EVENT: int = 2
+_HANDLED_WINDOWS_CTRL_EVENTS: frozenset[int] = frozenset(
+    {CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT}
+)
+
+
+@contextlib.contextmanager
+def _windows_console_ctrl_handler(
+    on_ctrl: Callable[[], None],
+    *,
+    platform_name: str | None = None,
+    kernel32: Any = None,
+    functype_factory: Any = None,
+) -> Iterator[None]:
+    """Register a Win32 ``SetConsoleCtrlHandler`` callback while ``pystray`` runs.
+
+    ``pystray.Icon.run()`` blocks the main thread inside Win32 ``GetMessageW()``,
+    preventing Python's ``SIGINT`` handler from firing until a UI event arrives.
+    Windows invokes console control handlers on a dedicated OS thread, allowing
+    ``icon.stop()`` (``WM_QUIT``) to unblock the message loop immediately on Ctrl+C.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if plat != "win32":
+        yield
+        return
+
+    k32 = kernel32
+    if k32 is None:
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            yield
+            return
+        try:
+            k32 = win_dll("kernel32", use_last_error=True)
+        except Exception:
+            logger.debug("Could not load kernel32 for console control handler.", exc_info=True)
+            yield
+            return
+
+    set_handler = getattr(k32, "SetConsoleCtrlHandler", None)
+    if set_handler is None:
+        yield
+        return
+
+    factory = (
+        functype_factory
+        if functype_factory is not None
+        else getattr(ctypes, "WINFUNCTYPE", None)
+    )
+    if factory is None:
+        yield
+        return
+
+    handler_type = factory(ctypes.c_int, ctypes.c_uint)
+
+    def _console_ctrl_callback(ctrl_type: int) -> bool:
+        if int(ctrl_type) not in _HANDLED_WINDOWS_CTRL_EVENTS:
+            return False
+        try:
+            on_ctrl()
+        except Exception:
+            logger.debug("Ignoring error inside Windows console control handler.", exc_info=True)
+        return True
+
+    # Hold a strong reference to c_handler for the entire lifetime of the tray loop.
+    c_handler = handler_type(_console_ctrl_callback)
+
+    with contextlib.suppress(Exception):
+        if hasattr(set_handler, "argtypes"):
+            set_handler.argtypes = [handler_type, ctypes.c_int]
+            set_handler.restype = ctypes.c_int
+
+    registered = False
+    try:
+        registered = bool(set_handler(c_handler, True))
+    except Exception:
+        logger.debug("SetConsoleCtrlHandler registration failed.", exc_info=True)
+        registered = False
+
+    try:
+        yield
+    finally:
+        if registered:
+            with contextlib.suppress(Exception):
+                set_handler(c_handler, False)
 
 TRAY_COLORS: dict[str, tuple[int, int, int, int]] = {
     "armed": (16, 185, 129, 255),       # Emerald
@@ -108,6 +200,8 @@ class FaceLockTray:
         self._open_url = webbrowser.open if open_url is None else open_url
         self._pystray = pystray_module
         self._icon: Any = None
+        self._quit_lock = threading.Lock()
+        self._quit_dispatched = False
 
     def _load_pystray(self) -> Any:
         if self._pystray is not None:
@@ -185,6 +279,10 @@ class FaceLockTray:
 
     def handle_quit(self, icon: Any = None, _item: Any = None) -> None:
         target = icon if icon is not None else self._icon
+        with self._quit_lock:
+            if self._quit_dispatched:
+                return
+            self._quit_dispatched = True
         if target is not None:
             try:
                 target.stop()
@@ -268,8 +366,11 @@ class FaceLockTray:
 
     def run(self) -> None:
         """Start the system tray event loop (blocks until stopped)."""
+        with self._quit_lock:
+            self._quit_dispatched = False
         icon = self.build_icon()
-        icon.run()
+        with _windows_console_ctrl_handler(lambda: self.handle_quit(icon)):
+            icon.run()
 
     def stop(self) -> None:
         icon = self._icon

@@ -11,7 +11,14 @@ import pytest
 from face_lock.lockers import LockResult
 from face_lock.state_machine import GuardMode
 from face_lock.storage import save_encodings
-from face_lock.tray import FaceLockTray, render_tray_icon
+from face_lock.tray import (
+    CTRL_BREAK_EVENT,
+    CTRL_C_EVENT,
+    CTRL_CLOSE_EVENT,
+    FaceLockTray,
+    _windows_console_ctrl_handler,
+    render_tray_icon,
+)
 from face_lock.web.controller import FaceLockController
 
 
@@ -251,5 +258,143 @@ def test_tray_build_menu_validates_with_real_pystray(
         controller.update_config({"language": "es"})
         assert items[0].text == "FaceLock — EN PAUSA"
         assert mode_items[0].text == "Guardia de intrusos"
+    finally:
+        controller.shutdown()
+
+
+def test_windows_console_ctrl_handler_registers_invokes_stop_and_unregisters() -> None:
+    calls: list[tuple[Any, bool]] = []
+    stop_calls: list[str] = []
+
+    class _FakeKernel32:
+        def SetConsoleCtrlHandler(self, handler: Any, add: bool) -> int:
+            calls.append((handler, bool(add)))
+            return 1
+
+    def fake_functype(_restype: Any, *_argtypes: Any):
+        return lambda fn: fn
+
+    with _windows_console_ctrl_handler(
+        lambda: stop_calls.append("stop"),
+        platform_name="win32",
+        kernel32=_FakeKernel32(),
+        functype_factory=fake_functype,
+    ):
+        assert len(calls) == 1
+        registered_handler, was_added = calls[0]
+        assert was_added is True
+
+        # CTRL_C_EVENT, CTRL_BREAK_EVENT, and CTRL_CLOSE_EVENT invoke stop and return True.
+        assert registered_handler(CTRL_C_EVENT) is True
+        assert registered_handler(CTRL_BREAK_EVENT) is True
+        assert registered_handler(CTRL_CLOSE_EVENT) is True
+        assert stop_calls == ["stop", "stop", "stop"]
+
+        # Unhandled events (e.g. CTRL_LOGOFF_EVENT = 5) return False without invoking stop.
+        assert registered_handler(5) is False
+        assert len(stop_calls) == 3
+
+    # Unregistered with the exact same handler reference in finally.
+    assert len(calls) == 2
+    assert calls[1] == (calls[0][0], False)
+
+
+def test_windows_console_ctrl_handler_unregisters_on_exception_and_noop_on_linux() -> None:
+    calls: list[tuple[Any, bool]] = []
+
+    class _FakeKernel32:
+        def SetConsoleCtrlHandler(self, handler: Any, add: bool) -> int:
+            calls.append((handler, bool(add)))
+            return 1
+
+    # Non-Windows platform is a clean no-op.
+    with _windows_console_ctrl_handler(
+        lambda: None,
+        platform_name="linux",
+        kernel32=_FakeKernel32(),
+        functype_factory=lambda *_a: (lambda fn: fn),
+    ):
+        pass
+    assert calls == []
+
+    # Exception inside tray loop still unregisters the handler in finally.
+    with (
+        pytest.raises(RuntimeError, match="tray boom"),
+        _windows_console_ctrl_handler(
+            lambda: None,
+            platform_name="win32",
+            kernel32=_FakeKernel32(),
+            functype_factory=lambda *_a: (lambda fn: fn),
+        ),
+    ):
+        raise RuntimeError("tray boom")
+
+    assert len(calls) == 2
+    assert calls[0][1] is True
+    assert calls[1] == (calls[0][0], False)
+
+
+def test_tray_run_handles_ctrl_c_via_windows_console_handler_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated Windows CTRL_C_EVENT during icon.run() stops tray and invokes on_quit once."""
+    import face_lock.tray as tray_mod
+
+    registered: list[Any] = []
+    unregistered: list[Any] = []
+    quit_count = [0]
+
+    class _FakeKernel32:
+        def SetConsoleCtrlHandler(self, handler: Any, add: bool) -> int:
+            if add:
+                registered.append(handler)
+            else:
+                unregistered.append(handler)
+            return 1
+
+    class _CtrlCIcon(_FakeIcon):
+        def run(self) -> None:
+            self.ran = True
+            assert len(registered) == 1
+            # Simulate user pressing Ctrl+C twice while blocked in Win32 GetMessageW().
+            assert registered[0](CTRL_C_EVENT) is True
+            assert registered[0](CTRL_C_EVENT) is True
+
+    class _CtrlCPystray(_FakePystray):
+        Icon = _CtrlCIcon
+
+    orig_ctx = tray_mod._windows_console_ctrl_handler
+    monkeypatch.setattr(
+        tray_mod,
+        "_windows_console_ctrl_handler",
+        lambda on_ctrl: orig_ctx(
+            on_ctrl,
+            platform_name="win32",
+            kernel32=_FakeKernel32(),
+            functype_factory=lambda *_a: (lambda fn: fn),
+        ),
+    )
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FakeCamera(),
+        annotate_preview=False,
+    )
+    try:
+        tray = FaceLockTray(
+            controller,
+            "http://127.0.0.1:8765",
+            on_quit=lambda: quit_count.__setitem__(0, quit_count[0] + 1),
+            pystray_module=_CtrlCPystray,
+        )
+        tray.run()
+        assert tray._icon.ran is True
+        assert tray._icon.stopped is True
+        assert quit_count[0] == 1
+        assert unregistered == registered
     finally:
         controller.shutdown()

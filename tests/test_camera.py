@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 
-from face_lock.camera import list_cameras
+from face_lock.camera import _default_capture_backend, list_cameras, open_camera
 
 
 class _ProbeCapture:
@@ -156,3 +157,99 @@ def test_list_cameras_releases_handle_on_exception_and_includes_high_active_inde
         "height": 720,
     }
     assert all(cap.released for cap in caps)
+
+
+def test_default_capture_backend_prefers_dshow_on_windows_and_cap_any_on_linux() -> None:
+    fake_cv2 = SimpleNamespace(CAP_ANY=0, CAP_DSHOW=700)
+
+    assert _default_capture_backend(fake_cv2, platform_name="win32") == 700
+    assert _default_capture_backend(fake_cv2, platform_name="linux") == 0
+    assert _default_capture_backend(fake_cv2, platform_name="darwin") == 0
+
+    # If CAP_DSHOW is absent on a stripped build, falls back cleanly to CAP_ANY.
+    no_dshow_cv2 = SimpleNamespace(CAP_ANY=0)
+    assert _default_capture_backend(no_dshow_cv2, platform_name="win32") == 0
+
+
+def test_open_camera_windows_dshow_fallback_and_no_msmf_during_list_cameras() -> None:
+    calls: list[tuple[int, int | None]] = []
+    caps: list[_ProbeCapture] = []
+
+    def fake_video_capture(idx: int, backend: int | None = None) -> _ProbeCapture:
+        calls.append((idx, backend))
+        # Simulate idx=0 failing DirectShow but opening via CAP_ANY, while idx=1 opens DirectShow.
+        if idx == 0 and backend == 700:
+            cap = _ProbeCapture(opened=False)
+        elif idx == 0 and backend == 0:
+            cap = _ProbeCapture(opened=True, width=640.0, height=480.0)
+        elif idx == 1 and backend == 700:
+            cap = _ProbeCapture(opened=True, width=1280.0, height=720.0)
+        else:
+            cap = _ProbeCapture(opened=False)
+        caps.append(cap)
+        return cap
+
+    fake_cv2 = SimpleNamespace(CAP_ANY=0, CAP_DSHOW=700, VideoCapture=fake_video_capture)
+
+    # Runtime open_camera() tries CAP_DSHOW first, releases failed handle, and
+    # falls back once to CAP_ANY.
+    cap0 = open_camera(0, cv2_module=fake_cv2, platform_name="win32")
+    assert cap0.isOpened() is True
+    assert calls == [(0, 700), (0, 0)]
+    assert caps[0].released is True
+
+    # list_cameras() probes strictly with CAP_DSHOW (allow_fallback=False) -> NEVER touches CAP_ANY!
+    calls.clear()
+    caps.clear()
+    found = list_cameras(max_index=4, platform_name="win32", cv2_module=fake_cv2)
+    assert found == [{"index": 1, "name": "Camera 2 (1280×720)", "width": 1280, "height": 720}]
+    assert all(backend == 700 for _, backend in calls)
+    assert all(cap.released for cap in caps)
+
+
+def test_list_cameras_silences_and_restores_opencv_log_level_and_handles_missing_logging() -> None:
+    current_level = [3]  # e.g. LOG_LEVEL_WARNING
+    seen_levels_during_probe: list[int] = []
+
+    def get_level() -> int:
+        return current_level[0]
+
+    def set_level(level: int) -> None:
+        current_level[0] = level
+
+    fake_cv2_with_logging = SimpleNamespace(
+        CAP_ANY=0,
+        CAP_DSHOW=700,
+        utils=SimpleNamespace(
+            logging=SimpleNamespace(
+                LOG_LEVEL_SILENT=0,
+                getLogLevel=get_level,
+                setLogLevel=set_level,
+            )
+        ),
+    )
+
+    def probe_opener(idx: int) -> _ProbeCapture:
+        seen_levels_during_probe.append(current_level[0])
+        return _ProbeCapture(opened=(idx == 0), width=640.0, height=480.0)
+
+    cams = list_cameras(
+        max_index=3,
+        opener=probe_opener,
+        platform_name="linux",
+        cv2_module=fake_cv2_with_logging,
+    )
+    assert len(cams) == 1
+    assert seen_levels_during_probe and all(lvl == 0 for lvl in seen_levels_during_probe)
+    # Original OpenCV log level MUST be restored after enumeration!
+    assert current_level[0] == 3
+
+    # Also verify graceful behavior when cv2.utils.logging does not exist at all.
+    fake_cv2_without_logging = SimpleNamespace(CAP_ANY=0)
+    cams2 = list_cameras(
+        max_index=3,
+        opener=lambda idx: _ProbeCapture(opened=(idx == 0), width=640.0, height=480.0),
+        platform_name="linux",
+        cv2_module=fake_cv2_without_logging,
+    )
+    assert len(cams2) == 1

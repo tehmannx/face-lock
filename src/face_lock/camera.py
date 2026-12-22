@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +17,100 @@ _CAP_PROP_FRAME_HEIGHT: int = 4
 _LINUX_V4L2_SYSFS: Path = Path("/sys/class/video4linux")
 
 
-def open_camera(index: int) -> Any:
+def _default_capture_backend(
+    cv2_module: Any | None = None,
+    *,
+    platform_name: str | None = None,
+) -> int:
+    """Return the primary OpenCV capture backend for the current OS.
+
+    On Windows, OpenCV's ``CAP_ANY`` resolves to ``CAP_MSMF``, which can stall
+    for 70+ seconds on external USB webcams (e.g., Logitech C920). Selecting
+    ``CAP_DSHOW`` consistently for both runtime capture and enumeration ensures
+    fast (~1s) opens and strict 1:1 index parity.
+    """
+    mod = cv2_module
+    if mod is None:
+        import cv2 as mod  # type: ignore[no-redef]
+
+    plat = sys.platform if platform_name is None else platform_name
+    cap_any = int(getattr(mod, "CAP_ANY", 0))
+    if plat == "win32":
+        return int(getattr(mod, "CAP_DSHOW", cap_any))
+    return cap_any
+
+
+@contextlib.contextmanager
+def _silence_opencv_logs(cv2_module: Any | None = None) -> Iterator[None]:
+    """Temporarily silence noisy OpenCV C++ probe warnings, restoring previous level."""
+    mod = cv2_module
+    if mod is None:
+        try:
+            import cv2 as mod  # type: ignore[no-redef]
+        except Exception:
+            yield
+            return
+
+    utils = getattr(mod, "utils", None)
+    cv_logging = getattr(utils, "logging", None)
+    get_level = getattr(cv_logging, "getLogLevel", None)
+    set_level = getattr(cv_logging, "setLogLevel", None)
+    silent_level = getattr(cv_logging, "LOG_LEVEL_SILENT", None)
+
+    if not (callable(get_level) and callable(set_level) and silent_level is not None):
+        yield
+        return
+
+    prev_level: Any = None
+    silenced = False
+    try:
+        prev_level = get_level()
+        set_level(silent_level)
+        silenced = True
+    except Exception:
+        silenced = False
+
+    try:
+        yield
+    finally:
+        if silenced and prev_level is not None:
+            with contextlib.suppress(Exception):
+                set_level(prev_level)
+
+
+def open_camera(
+    index: int,
+    *,
+    allow_fallback: bool = True,
+    cv2_module: Any | None = None,
+    platform_name: str | None = None,
+) -> Any:
     """Open camera ``index`` with the canonical OpenCV capture backend for this OS.
 
-    Using a single shared opener across ``Camera.open()``, monitoring, enrollment,
-    and ``list_cameras()`` guarantees enumerated indices map 1:1 to runtime indices.
+    On Windows, opens with ``CAP_DSHOW`` first and (when ``allow_fallback=True``)
+    falls back once to ``CAP_ANY`` if DirectShow cannot open the requested index.
+    Probing during ``list_cameras()`` sets ``allow_fallback=False`` so slow MSMF
+    devices or empty slots never stall enumeration.
     """
-    import cv2
+    mod = cv2_module
+    if mod is None:
+        import cv2 as mod  # type: ignore[no-redef]
 
-    return cv2.VideoCapture(int(index))
+    idx = int(index)
+    plat = sys.platform if platform_name is None else platform_name
+    cap_any = int(getattr(mod, "CAP_ANY", 0))
+    backend = _default_capture_backend(mod, platform_name=plat)
+
+    if backend != cap_any:
+        cap = mod.VideoCapture(idx, backend)
+        if allow_fallback and plat == "win32" and (cap is None or not cap.isOpened()):
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+            return mod.VideoCapture(idx, cap_any)
+        return cap
+
+    return mod.VideoCapture(idx)
 
 
 class Camera:
@@ -33,7 +118,7 @@ class Camera:
 
     @staticmethod
     def open(index: int) -> Any:
-        return open_camera(index)
+        return open_camera(index, allow_fallback=True)
 
 
 def _read_linux_camera_name(
@@ -131,6 +216,7 @@ def list_cameras(
     opener: Callable[[int], Any] | None = None,
     platform_name: str | None = None,
     sysfs_root: Path = _LINUX_V4L2_SYSFS,
+    cv2_module: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Safely enumerate available cameras without ever double-opening ``active_index``.
 
@@ -139,72 +225,87 @@ def list_cameras(
         active_index: Camera index currently held open by the application. Included
             directly using ``active_resolution`` without opening a second handle.
         active_resolution: Optional ``(width, height)`` of the currently open camera.
-        opener: Optional callable ``(index) -> capture`` (defaults to ``Camera.open``).
+        opener: Optional callable ``(index) -> capture`` (defaults to ``open_camera``
+            with ``allow_fallback=False`` so Windows never falls back to slow MSMF).
         platform_name: Optional platform override for testing.
         sysfs_root: Optional Linux V4L2 sysfs path override for testing.
+        cv2_module: Optional OpenCV module override for testing.
 
     Returns:
         List of ``{"index": int, "name": str, "width": int | None, "height": int | None}``.
     """
-    open_fn = Camera.open if opener is None else opener
+    if opener is None:
+        def open_fn(idx: int) -> Any:
+            return open_camera(
+                idx,
+                allow_fallback=False,
+                cv2_module=cv2_module,
+                platform_name=platform_name,
+            )
+    else:
+        open_fn = opener
+
     probe_limit = max(1, min(int(max_index), MAX_CAMERA_INDEX + 1))
 
     cameras: list[dict[str, Any]] = []
     consecutive_misses = 0
 
-    for index in range(probe_limit):
-        if active_index is not None and index == active_index:
-            w, h = _normalize_resolution(active_resolution)
-            friendly = _read_linux_camera_name(
-                index, platform_name=platform_name, sysfs_root=sysfs_root
-            )
-            cameras.append(
-                {
-                    "index": index,
-                    "name": _format_camera_label(index, friendly_name=friendly, width=w, height=h),
-                    "width": w,
-                    "height": h,
-                }
-            )
-            consecutive_misses = 0
-            continue
+    with _silence_opencv_logs(cv2_module):
+        for index in range(probe_limit):
+            if active_index is not None and index == active_index:
+                w, h = _normalize_resolution(active_resolution)
+                friendly = _read_linux_camera_name(
+                    index, platform_name=platform_name, sysfs_root=sysfs_root
+                )
+                cameras.append(
+                    {
+                        "index": index,
+                        "name": _format_camera_label(
+                            index, friendly_name=friendly, width=w, height=h
+                        ),
+                        "width": w,
+                        "height": h,
+                    }
+                )
+                consecutive_misses = 0
+                continue
 
-        cap: Any = None
-        opened = False
-        width: int | None = None
-        height: int | None = None
-        try:
-            cap = open_fn(index)
-            if cap is not None and cap.isOpened():
-                opened = True
-                width, height = _probe_resolution(cap)
-        except Exception:
+            cap: Any = None
             opened = False
-        finally:
-            if cap is not None:
-                with contextlib.suppress(Exception):
-                    cap.release()
+            width: int | None = None
+            height: int | None = None
+            try:
+                cap = open_fn(index)
+                if cap is not None and cap.isOpened():
+                    opened = True
+                    width, height = _probe_resolution(cap)
+            except Exception:
+                opened = False
+            finally:
+                if cap is not None:
+                    with contextlib.suppress(Exception):
+                        cap.release()
 
-        if opened:
-            consecutive_misses = 0
-            friendly = _read_linux_camera_name(
-                index, platform_name=platform_name, sysfs_root=sysfs_root
-            )
-            cameras.append(
-                {
-                    "index": index,
-                    "name": _format_camera_label(
-                        index, friendly_name=friendly, width=width, height=height
-                    ),
-                    "width": width,
-                    "height": height,
-                }
-            )
-        else:
-            consecutive_misses += 1
-            # Stop early after 2 consecutive misses once index >= 2 so probing stays fast (<1s).
-            if index >= 2 and consecutive_misses >= 2:
-                break
+            if opened:
+                consecutive_misses = 0
+                friendly = _read_linux_camera_name(
+                    index, platform_name=platform_name, sysfs_root=sysfs_root
+                )
+                cameras.append(
+                    {
+                        "index": index,
+                        "name": _format_camera_label(
+                            index, friendly_name=friendly, width=width, height=height
+                        ),
+                        "width": width,
+                        "height": height,
+                    }
+                )
+            else:
+                consecutive_misses += 1
+                # Stop early after 2 consecutive misses once index >= 2 so probing stays fast (<1s).
+                if index >= 2 and consecutive_misses >= 2:
+                    break
 
     # Ensure an active camera outside probe_limit (e.g., configured via CLI) is still listed.
     if (
@@ -235,6 +336,7 @@ __all__ = [
     "DEFAULT_MAX_PROBE_INDEX",
     "MAX_CAMERA_INDEX",
     "Camera",
+    "_default_capture_backend",
     "list_cameras",
     "open_camera",
 ]

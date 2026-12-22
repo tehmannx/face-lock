@@ -229,6 +229,7 @@ class FaceLockController:
         self._encodings_path = Path(encodings_path)
         self._snapshots_dir = Path(snapshots_dir)
         self._recognizer = recognizer if recognizer is not None else FaceRecognizer()
+        self._uses_default_camera_factory = camera_factory is None
         self._camera_factory = (
             _default_camera_factory if camera_factory is None else camera_factory
         )
@@ -444,10 +445,12 @@ class FaceLockController:
             active_index, active_resolution = self._active_camera_info_locked()
 
         # Probe hardware outside _op_lock so USB driver latency never stalls /api/status.
+        # When using the default camera factory, pass opener=None so list_cameras() uses
+        # allow_fallback=False (strict DirectShow on Windows, never falling back to MSMF).
         detected = list_cameras(
             active_index=active_index,
             active_resolution=active_resolution,
-            opener=self._camera_factory,
+            opener=None if self._uses_default_camera_factory else self._camera_factory,
         )
 
         with self._op_lock:

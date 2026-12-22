@@ -130,6 +130,8 @@ def run_ui_app(
             logger.debug("Could not open browser automatically.", exc_info=True)
 
     def _request_shutdown(*_args: object) -> None:
+        if shutdown_event.is_set():
+            return
         shutdown_event.set()
         if tray_ref:
             tray_ref[0].stop()
