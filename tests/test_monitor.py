@@ -979,17 +979,24 @@ def test_on_event_callback_never_holds_engine_lock(tmp_path: Path) -> None:
         eng = engine_ref[0]
         acquired_on_other_thread: list[bool] = []
 
+        # Calling get_status() directly inside on_event must never deadlock.
+        _ = eng.get_status()
+
         def probe() -> None:
-            got = eng._lock.acquire(blocking=False)
+            # Use a bounded blocking acquire rather than blocking=False: if the emitting
+            # thread (currently blocked in t.join()) holds the RLock, acquire(timeout=1.0)
+            # deterministically times out and fails; if a third thread transiently holds
+            # the lock for a few microseconds, acquire succeeds without false positives.
+            got = eng._lock.acquire(timeout=1.0)
             acquired_on_other_thread.append(got)
             if got:
                 eng._lock.release()
-            # Calling get_status() from another thread must also never deadlock.
-            _ = eng.get_status()
+                # Calling get_status() from another thread must also never deadlock.
+                _ = eng.get_status()
 
         t = threading.Thread(target=probe, daemon=True)
         t.start()
-        t.join(timeout=1.5)
+        t.join(timeout=2.0)
         if not acquired_on_other_thread or not acquired_on_other_thread[0]:
             lock_held_events.append(ev.kind)
 
