@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -121,10 +122,13 @@ def test_http_error_redacts_bot_token_from_result_and_logs(
         result = notifier.send_intruder_alert(snap)
 
     assert result.sent is False
+    assert result.error_code == "invalid_token"
     assert SECRET_TOKEN not in result.error
     assert "987654321" not in result.error
-    assert "bot[REDACTED]" in result.error
+    assert "URLError" not in result.error
+    assert "urlopen" not in result.error
 
+    assert any("bot[REDACTED]" in record.getMessage() for record in caplog.records)
     for record in caplog.records:
         assert SECRET_TOKEN not in record.getMessage()
         assert "987654321" not in record.getMessage()
@@ -143,12 +147,15 @@ def test_url_error_and_repr_never_leak_token(caplog: pytest.LogCaptureFixture) -
         result = notifier.send_test_alert()
 
     assert result.sent is False
+    assert result.error_code == "network"
     assert SECRET_TOKEN not in result.error
-    assert "bot[REDACTED]" in result.error
+    assert "URLError" not in result.error
+    assert "urlopen" not in result.error
+    assert any("bot[REDACTED]" in rec.getMessage() for rec in caplog.records)
     assert all(SECRET_TOKEN not in rec.getMessage() for rec in caplog.records)
 
 
-def test_telegram_ok_false_body_returns_failure() -> None:
+def test_telegram_ok_false_body_returns_failure(caplog: pytest.LogCaptureFixture) -> None:
     def ok_false_urlopen(req, timeout=15.0):
         return _FakeResponse(
             status=200,
@@ -156,10 +163,12 @@ def test_telegram_ok_false_body_returns_failure() -> None:
         )
 
     notifier = TelegramNotifier(SECRET_TOKEN, "424242", urlopen=ok_false_urlopen)
-    result = notifier.send_test_alert()
+    with caplog.at_level(logging.WARNING):
+        result = notifier.send_test_alert()
     assert result.sent is False
+    assert result.error_code == "api_error"
     assert SECRET_TOKEN not in result.error
-    assert "[REDACTED]" in result.error
+    assert any("[REDACTED]" in rec.getMessage() for rec in caplog.records)
 
 
 def test_redact_token_strips_generic_bot_urls_without_explicit_token() -> None:
@@ -381,17 +390,94 @@ def test_discover_telegram_chat_409_webhook_conflict() -> None:
 def test_discover_telegram_chat_network_error_redacts_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def raise_net_err(req, timeout=8.0):
+    sleeps: list[float] = []
+
+    def raise_net_err(req, timeout=10.0):
         raise urllib.error.URLError(
-            f"Timeout reaching https://api.telegram.org/bot{SECRET_TOKEN}/getMe"
+            TimeoutError(f"timed out reaching https://api.telegram.org/bot{SECRET_TOKEN}/getMe")
         )
 
     with caplog.at_level(logging.WARNING):
-        res = discover_telegram_chat(SECRET_TOKEN, urlopen=raise_net_err)
+        res = discover_telegram_chat(
+            SECRET_TOKEN,
+            urlopen=raise_net_err,
+            retry_backoff=0.4,
+            sleep=sleeps.append,
+        )
 
     assert res["ok"] is False
     assert res["status"] == "error"
+    assert res["error_code"] == "timeout"
+    assert sleeps == [0.4]
     assert SECRET_TOKEN not in res["message"]
     assert "987654321" not in res["message"]
-    assert "bot[REDACTED]" in res["message"]
+    assert "URLError" not in res["message"]
+    assert "urlopen" not in res["message"]
+    assert "respond in time" in res["message"]
+    assert any("bot[REDACTED]" in rec.getMessage() for rec in caplog.records)
     assert all(SECRET_TOKEN not in rec.getMessage() for rec in caplog.records)
+
+
+def test_discover_telegram_chat_retries_once_on_transient_timeout_and_recovers() -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def flaky_urlopen(req, timeout=10.0):
+        assert timeout == 10.0
+        calls.append(req.full_url)
+        # Fail first getMe and first getUpdates with timeout, succeed on retry!
+        if len(calls) in (1, 3):
+            raise urllib.error.URLError(TimeoutError("The read operation timed out"))
+        if req.full_url.endswith("/getMe"):
+            return _FakeResponse(200, b'{"ok": true, "result": {"username": "RetryBot"}}')
+        return _FakeResponse(
+            200,
+            b'{"ok": true, "result": [{"update_id": 1, "message": '
+            b'{"chat": {"id": 555444, "type": "private", "first_name": "Max"}}}]}',
+        )
+
+    res = discover_telegram_chat(
+        SECRET_TOKEN,
+        urlopen=flaky_urlopen,
+        retry_backoff=0.25,
+        sleep=sleeps.append,
+    )
+    assert res == {
+        "ok": True,
+        "status": "found",
+        "bot_username": "RetryBot",
+        "chat_id": "555444",
+        "chat_label": "Max",
+    }
+    assert len(calls) == 4
+    assert sleeps == [0.25, 0.25]
+
+
+def test_telegram_messages_and_errors_localize_cleanly(tmp_path: Path) -> None:
+    captured_bodies: list[bytes] = []
+
+    def fake_urlopen(req, timeout=15.0):
+        captured_bodies.append(bytes(req.data or b""))
+        return _FakeResponse(200, b'{"ok": true}')
+
+    notifier = TelegramNotifier(SECRET_TOKEN, "424242", language="de", urlopen=fake_urlopen)
+    assert notifier.send_test_alert().sent is True
+    assert "Testwarnung" in urllib.parse.unquote_plus(captured_bodies[0].decode("utf-8"))
+
+    snap = tmp_path / "snap.jpg"
+    snap.write_bytes(b"\xff\xd8\xff\xd9")
+    assert notifier.send_intruder_alert(snap, reason="intruder").sent is True
+    assert "Bildschirm gesperrt" in captured_bodies[1].decode("utf-8", errors="ignore")
+
+    # Localized German timeout error never leaks URLError/urlopen.
+    res = discover_telegram_chat(
+        SECRET_TOKEN,
+        language="de",
+        retry_backoff=0.0,
+        sleep=lambda _: None,
+        urlopen=lambda req, timeout=10.0: (_ for _ in ()).throw(TimeoutError("timed out")),
+    )
+    assert res["error_code"] == "timeout"
+    assert "rechtzeitig geantwortet" in res["message"]
+    assert "URLError" not in res["message"]
+    assert "urlopen" not in res["message"]

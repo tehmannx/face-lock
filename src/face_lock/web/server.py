@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from face_lock.config import ConfigError
+from face_lock.i18n import LANGUAGE_LABELS, load_translations, normalize_language
 from face_lock.web.controller import ControllerError, FaceLockController
 
 logger = logging.getLogger(__name__)
@@ -343,11 +344,28 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/i18n":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                req_lang = (qs.get("lang") or [""])[0].strip()
+                if not req_lang or req_lang.lower() == "auto":
+                    resolved = self.server.controller.get_resolved_language()
+                else:
+                    resolved = normalize_language(req_lang)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "language": resolved,
+                        "supported": dict(LANGUAGE_LABELS),
+                        "translations": load_translations(resolved),
+                    },
+                )
+                return
+
             if path == "/api/status":
                 self._send_json(HTTPStatus.OK, self.server.controller.get_status())
                 return
 
-            if path == "/api/config":
+            if path in ("/api/config", "/api/settings"):
                 self._send_json(HTTPStatus.OK, self.server.controller.get_public_config())
                 return
 
@@ -403,7 +421,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.controller.disarm())
                 return
 
-            if path == "/api/config":
+            if path in ("/api/config", "/api/settings"):
                 body = self._read_json_body(required=True)
                 if body is None:
                     return
@@ -451,7 +469,10 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                     chat_id_override=raw_chat_id,
                 )
                 status = HTTPStatus.OK if res.sent else HTTPStatus.BAD_GATEWAY
-                self._send_json(status, {"sent": res.sent, "error": res.error})
+                self._send_json(
+                    status,
+                    {"sent": res.sent, "error": res.error, "error_code": res.error_code},
+                )
                 return
 
             if path == "/api/enrollment/start":
@@ -509,7 +530,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
         path = self._clean_path()
         try:
-            if path == "/api/config":
+            if path in ("/api/config", "/api/settings"):
                 body = self._read_json_body(required=True)
                 if body is None:
                     return

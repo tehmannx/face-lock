@@ -9,6 +9,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
+from face_lock.i18n import translate
 from face_lock.state_machine import GuardMode
 from face_lock.web.controller import ControllerError, FaceLockController
 
@@ -23,10 +24,10 @@ TRAY_COLORS: dict[str, tuple[int, int, int, int]] = {
     "alert": (245, 158, 11, 255),       # Amber
 }
 
-MODE_DISPLAY_NAMES: tuple[tuple[GuardMode, str], ...] = (
-    (GuardMode.INTRUDER_GUARD, "Intruder Guard"),
-    (GuardMode.SHOULDER_SURF, "Shoulder-Surf Shield"),
-    (GuardMode.WALK_AWAY, "Walk-Away Auto-Lock"),
+MODE_TRANSLATION_KEYS: tuple[tuple[GuardMode, str], ...] = (
+    (GuardMode.INTRUDER_GUARD, "mode.intruder_guard"),
+    (GuardMode.SHOULDER_SURF, "mode.shoulder_surf"),
+    (GuardMode.WALK_AWAY, "mode.walk_away"),
 )
 
 
@@ -117,17 +118,39 @@ class FaceLockTray:
         return pystray
 
     # ------------------------------------------------------------------
-    # Menu callbacks (publicly testable)
+    # Menu callbacks & localized labels (publicly testable)
     # ------------------------------------------------------------------
+
+    def _lang(self) -> str:
+        return self._controller.get_resolved_language()
 
     def status_label(self) -> str:
         st = self._controller.get_status()
-        state = str(st.get("state", "disarmed")).replace("_", " ").title()
-        return f"FaceLock — {state}"
+        lang = self._lang()
+        state = str(st.get("state", "disarmed"))
+        state_key = f"status.{state}"
+        localized_state = translate(state_key, lang=lang)
+        if localized_state == state_key:
+            localized_state = state.replace("_", " ").upper()
+        return translate("tray.status", lang=lang, status=localized_state)
 
     def toggle_arm_label(self) -> str:
         st = self._controller.get_status()
-        return "Disarm" if st.get("armed") else "Arm Guard"
+        lang = self._lang()
+        key = "action.stop_protection" if st.get("armed") else "action.start_protection"
+        return translate(key, lang=lang)
+
+    def open_dashboard_label(self) -> str:
+        return translate("tray.open_dashboard", lang=self._lang())
+
+    def mode_menu_label(self) -> str:
+        return translate("tray.protection_mode", lang=self._lang())
+
+    def mode_label(self, mode: GuardMode) -> str:
+        return translate(f"mode.{mode.value}", lang=self._lang())
+
+    def quit_label(self) -> str:
+        return translate("tray.quit", lang=self._lang())
 
     def handle_open_dashboard(self, _icon: Any = None, _item: Any = None) -> None:
         try:
@@ -186,25 +209,37 @@ class FaceLockTray:
 
         return _checked
 
+    def _make_mode_text(self, mode: GuardMode) -> Callable[[Any], str]:
+        """Return an exact 1-arg ``(item)`` dynamic text callback required by pystray."""
+
+        def _text(_item: Any) -> str:
+            return self.mode_label(mode)
+
+        return _text
+
     def build_menu(self) -> Any:
         pystray = self._load_pystray()
         mode_items = [
             pystray.MenuItem(
-                label,
+                self._make_mode_text(mode),
                 self._make_mode_action(mode),
                 checked=self._make_mode_checked(mode),
                 radio=True,
             )
-            for mode, label in MODE_DISPLAY_NAMES
+            for mode, _key in MODE_TRANSLATION_KEYS
         ]
         return pystray.Menu(
             pystray.MenuItem(lambda _item: self.status_label(), None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Open Dashboard", self.handle_open_dashboard, default=True),
+            pystray.MenuItem(
+                lambda _item: self.open_dashboard_label(),
+                self.handle_open_dashboard,
+                default=True,
+            ),
             pystray.MenuItem(lambda _item: self.toggle_arm_label(), self.handle_toggle_arm),
-            pystray.MenuItem("Mode", pystray.Menu(*mode_items)),
+            pystray.MenuItem(lambda _item: self.mode_menu_label(), pystray.Menu(*mode_items)),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", self.handle_quit),
+            pystray.MenuItem(lambda _item: self.quit_label(), self.handle_quit),
         )
 
     def build_icon(self) -> Any:

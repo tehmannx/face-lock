@@ -1014,3 +1014,94 @@ def test_telegram_detect_and_live_test_overrides(web_env: dict[str, Any]) -> Non
     assert len(tg_requests) == 1
     assert f"/bot{saved_token}/sendMessage" in tg_requests[0][0]
     assert b"chat_id=777123" in tg_requests[0][1]
+
+
+def test_i18n_endpoint_and_language_settings_persistence(web_env: dict[str, Any]) -> None:
+    """GET /api/i18n, POST /api/settings language persistence, and default owner_grace=5.0."""
+    port = web_env["port"]
+
+    # Default config exposes owner_grace == 5.0 and language == "auto".
+    st, _, body = _raw_request(
+        port, "GET", "/api/settings", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    cfg = json.loads(body)
+    assert cfg["owner_grace"] == 5.0
+    assert cfg["language"] == "auto"
+
+    # GET /api/i18n enforces Host guard and returns strict security headers + translations.
+    st, _, _ = _raw_request(port, "GET", "/api/i18n", headers={"Host": f"evil.example:{port}"})
+    assert st == 403
+
+    st, hdrs, body = _raw_request(
+        port, "GET", "/api/i18n?lang=de-AT", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    assert hdrs["cache-control"] == "private, no-store"
+    assert hdrs["cross-origin-resource-policy"] == "same-origin"
+    payload = json.loads(body)
+    assert payload["language"] == "de"
+    assert set(payload["supported"].keys()) == {"en", "es", "de", "fr", "pt", "it"}
+    assert payload["translations"]["action.start_protection"] == "Schutz starten"
+    assert payload["translations"]["status.armed"] == "AKTIV"
+
+    # Persist language via POST /api/settings -> reflected in /api/status and /api/i18n.
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"language": "fr"}).encode(),
+    )
+    assert st == 200
+    updated = json.loads(body)
+    assert updated["language"] == "fr"
+    assert updated["resolved_language"] == "fr"
+
+    st, _, status_body = _raw_request(
+        port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    status_json = json.loads(status_body)
+    assert status_json["language"] == "fr"
+    assert status_json["resolved_language"] == "fr"
+
+    st, _, i18n_body = _raw_request(
+        port, "GET", "/api/i18n", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    assert json.loads(i18n_body)["language"] == "fr"
+
+    # Invalid language rejected cleanly with 400 + Connection: close.
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"language": "xx"}).encode(),
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+
+def test_monitor_preview_mirrors_frame_and_draws_color_coded_boxes_only() -> None:
+    """Zero-cost live monitor preview mirrors frame & boxes without mutating clean_frame."""
+    from face_lock.web.controller import _annotate_monitor_preview
+
+    clean = np.zeros((60, 100, 3), dtype=np.uint8)
+    clean[:, 0, :] = 255  # white marker on raw left column (x=0)
+    clean_copy = clean.copy()
+
+    # Raw detection box at left=10..right=30 -> mirrored x spans 70..90.
+    annotated = _annotate_monitor_preview(
+        clean,
+        detections=(((10, 30, 40, 10), True), ((15, 60, 45, 50), False)),
+    )
+    # Original clean frame MUST remain untouched & unmirrored for raw snapshots.
+    np.testing.assert_array_equal(clean, clean_copy)
+    # Left marker moved to right edge (x=99) -> frame was mirrored.
+    assert tuple(int(c) for c in annotated[0, 99]) == (255, 255, 255)
+    # Owner box drawn in emerald BGR (129, 185, 16) at mirrored x=70, y=10.
+    assert tuple(int(c) for c in annotated[10, 70]) == (129, 185, 16)
+    # Unknown box drawn in red BGR (68, 68, 239) at mirrored x=40, y=15.
+    assert tuple(int(c) for c in annotated[15, 40]) == (68, 68, 239)

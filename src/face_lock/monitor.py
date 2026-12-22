@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from face_lock.config import AppConfig, ConfigError
+from face_lock.i18n import resolve_language
 from face_lock.lockers import LockResult, ScreenLocker, get_screen_locker
 from face_lock.lockers.macos import MacOSScreenLocker
 from face_lock.notifier import TelegramNotifier
@@ -288,6 +289,7 @@ class MonitorEngine:
             else TelegramNotifier(
                 token=self._config.telegram_token,
                 chat_id=self._config.telegram_chat_id,
+                language=resolve_language(self._config.language),
             )
         )
         self._on_event = on_event
@@ -307,6 +309,7 @@ class MonitorEngine:
         self._running = False
         self._paused_for_lock = False
         self._latest_frame: np.ndarray | None = None
+        self._latest_detections: tuple[tuple[tuple[int, int, int, int], bool], ...] = ()
         self._last_lock_reason: str | None = None
         self._last_snapshot_path: Path | None = None
         self._last_error: str = ""
@@ -405,6 +408,7 @@ class MonitorEngine:
                 self._thread = None
                 self._stop_event = None
                 self._latest_frame = None
+                self._latest_detections = ()
 
         if still_alive:
             logger.warning("MonitorEngine worker thread did not exit within %.1fs.", timeout)
@@ -527,6 +531,21 @@ class MonitorEngine:
                 return None
             return self._latest_frame.copy()
 
+    def get_latest_frame_and_detections(
+        self,
+    ) -> tuple[np.ndarray | None, tuple[tuple[tuple[int, int, int, int], bool], ...]]:
+        """Return a copy of the latest frame and cached ``(box, is_known)`` pairs."""
+        with self._lock:
+            if self._latest_frame is None:
+                return None, ()
+            return self._latest_frame.copy(), self._latest_detections
+
+    @property
+    def last_owner_seen(self) -> float | None:
+        """Return monotonic timestamp when the owner was last confirmed present."""
+        with self._lock:
+            return self._sm.last_owner_seen
+
     def get_latest_jpeg(self, *, quality: int = 80) -> bytes | None:
         """Encode the latest preview frame as JPEG bytes (for Milestone 3 web UI streaming)."""
         frame = self.get_latest_frame()
@@ -646,15 +665,24 @@ class MonitorEngine:
                 )
                 return False
 
-            if not still_unknown:
+            aborted_by_owner = require_no_owner and owner_recognized
+            if aborted_by_owner or not still_unknown:
                 with self._lock:
                     self._sm.cancel_pending_lock(
                         self._clock(),
                         owner_recognized=owner_recognized,
                     )
+                cancel_msg = (
+                    f"Lock cancelled ({action.reason}) — owner recognized at full resolution."
+                    if aborted_by_owner
+                    else (
+                        f"Lock cancelled ({action.reason}) — full-res re-check did not "
+                        "confirm threat."
+                    )
+                )
                 self._emit(
                     "lock_cancelled",
-                    f"Lock cancelled ({action.reason}) — full-res re-check did not confirm threat.",
+                    cancel_msg,
                     reason=action.reason,
                     owner_recognized=owner_recognized,
                 )
@@ -753,6 +781,7 @@ class MonitorEngine:
                         grabber = None
                         with self._lock:
                             self._latest_frame = None
+                            self._latest_detections = ()
                         stop_event.wait(self._camera_retry_backoff)
                         continue
                     stop_event.wait(0.05)
@@ -775,6 +804,7 @@ class MonitorEngine:
                     )
                     with self._lock:
                         self._latest_frame = preview
+                        self._latest_detections = ()
                     stop_event.wait(max(0.05, interval))
                     continue
 
@@ -793,6 +823,7 @@ class MonitorEngine:
                         grabber = None
                         with self._lock:
                             self._latest_frame = None
+                            self._latest_detections = ()
                         stop_event.wait(self._camera_retry_backoff)
                         continue
                     stop_event.wait(0.1)
@@ -829,8 +860,12 @@ class MonitorEngine:
                 else:
                     preview = clean_frame
 
+                detections_cache = tuple(
+                    (det.location, det.is_known) for det in analysis.detections
+                )
                 with self._lock:
                     self._latest_frame = preview
+                    self._latest_detections = detections_cache
 
                 if transition.action is not None:
                     locked = self._handle_lock_action(transition.action, clean_frame, stop_event)
@@ -840,6 +875,7 @@ class MonitorEngine:
                         with self._lock:
                             self._paused_for_lock = True
                             self._latest_frame = None
+                            self._latest_detections = ()
                         grabber.stop()
                         grabber = None
                         self._emit(
@@ -877,3 +913,4 @@ class MonitorEngine:
                     self._thread = None
                     self._stop_event = None
                     self._latest_frame = None
+                    self._latest_detections = ()

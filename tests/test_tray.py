@@ -114,6 +114,7 @@ def test_tray_menu_callbacks_control_controller_and_quit(tmp_path: Path) -> None
         camera_factory=lambda _idx: _FakeCamera(),
         annotate_preview=False,
     )
+    controller.update_config({"language": "en"})
 
     opened_urls: list[str] = []
     quit_called = False
@@ -134,21 +135,31 @@ def test_tray_menu_callbacks_control_controller_and_quit(tmp_path: Path) -> None
         assert icon.name == "face-lock"
         assert icon.icon.size == (64, 64)
 
-        assert tray.status_label() == "FaceLock — Disarmed"
-        assert tray.toggle_arm_label() == "Arm Guard"
+        assert tray.status_label() == "FaceLock — PAUSED"
+        assert tray.toggle_arm_label() == "Start Protection"
 
         # Open Dashboard callback
         tray.handle_open_dashboard()
         assert opened_urls == ["http://127.0.0.1:8765"]
 
-        # Arm / Disarm toggle
+        # Start / Stop Protection toggle
         tray.handle_toggle_arm()
         assert controller.get_status()["armed"] is True
-        assert tray.toggle_arm_label() == "Disarm"
+        assert tray.status_label() == "FaceLock — ACTIVE"
+        assert tray.toggle_arm_label() == "Stop Protection"
 
         tray.handle_toggle_arm()
         assert controller.get_status()["armed"] is False
-        assert tray.toggle_arm_label() == "Arm Guard"
+        assert tray.toggle_arm_label() == "Start Protection"
+
+        # Switching language dynamically updates all tray labels immediately!
+        controller.update_config({"language": "de"})
+        assert tray.status_label() == "FaceLock — PAUSIERT"
+        assert tray.toggle_arm_label() == "Schutz starten"
+        assert tray.open_dashboard_label() == "Dashboard öffnen"
+        assert tray.mode_menu_label() == "Schutzmodus"
+        assert tray.mode_label(GuardMode.INTRUDER_GUARD) == "Eindringlingsschutz"
+        assert tray.quit_label() == "Beenden"
 
         # Mode selection radio submenu
         assert tray.is_mode_selected(GuardMode.INTRUDER_GUARD) is True
@@ -221,17 +232,24 @@ def test_tray_build_menu_validates_with_real_pystray(
         camera_factory=lambda _idx: _FakeCamera(),
         annotate_preview=False,
     )
+    controller.update_config({"language": "en"})
     try:
         tray = FaceLockTray(controller, "http://127.0.0.1:8765", pystray_module=pystray)
         menu = tray.build_menu()
         assert isinstance(menu, pystray.Menu)
         # Evaluate dynamic labels and radio checked callbacks via real MenuItem descriptors.
         items = list(menu.items)
-        assert items[0].text == "FaceLock — Disarmed"
-        mode_submenu = next(i.submenu for i in items if i.text == "Mode")
+        assert items[0].text == "FaceLock — PAUSED"
+        mode_submenu = next(i.submenu for i in items if i.text == "Protection Mode")
         mode_items = list(mode_submenu.items)
         assert len(mode_items) == 3
+        assert mode_items[0].text == "Intruder Guard"
         assert mode_items[0].checked is True
         assert mode_items[1].checked is False
+
+        # Switching to Spanish dynamically updates live pystray menu descriptors.
+        controller.update_config({"language": "es"})
+        assert items[0].text == "FaceLock — EN PAUSA"
+        assert mode_items[0].text == "Guardia de intrusos"
     finally:
         controller.shutdown()

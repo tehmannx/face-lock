@@ -67,6 +67,7 @@ face-lock-ui = "face_lock.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"face_lock" = ["locales/*.json"]
 "face_lock.web" = ["static/*"]
 
 [tool.ruff]

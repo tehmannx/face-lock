@@ -702,3 +702,113 @@ def test_disarm_during_confirm_full_res_cancels_lock_and_alerts(tmp_path: Path) 
     finally:
         allow_confirm_return.set()
         engine.stop()
+
+
+def test_intruder_guard_full_res_owner_rescue_aborts_lock_and_refreshes_owner_grace(
+    tmp_path: Path,
+) -> None:
+    """In INTRUDER_GUARD, recognizing owner at full res aborts lock and refreshes owner_grace."""
+    now_value = [100.0]
+    cancelled_events: list[MonitorEvent] = []
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    unknown_downscaled = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.7),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _OwnerRescuedRecognizer:
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return unknown_downscaled
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            # Full-res recognizes the owner alongside an unknown face:
+            # - INTRUDER_GUARD (require_no_owner=True) -> owner rescue!
+            # - SHOULDER_SURF (require_no_owner=False) -> still locks!
+            return (not require_no_owner), True
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("locked")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True)
+
+    snaps = SnapshotStore(tmp_path / "snaps")
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(mode=GuardMode.INTRUDER_GUARD, streak_limit=1, owner_grace=5.0, interval=0.01),
+        recognizer=_OwnerRescuedRecognizer(),  # type: ignore[arg-type]
+        locker=_SpyLocker(),
+        snapshot_store=snaps,
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        clock=lambda: now_value[0],
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        on_event=lambda ev: cancelled_events.append(ev) if ev.kind == "lock_cancelled" else None,
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert _wait_until(lambda: len(cancelled_events) >= 1)
+        assert cancelled_events[0].details.get("owner_recognized") is True
+        assert engine.last_owner_seen == 100.0
+        assert engine.get_status().unknown_streak == 0
+        # Zero-cost cached detections are available alongside the clean frame.
+        frame, dets = engine.get_latest_frame_and_detections()
+        assert frame is not None
+        assert dets == (((10, 40, 40, 10), False),)
+    finally:
+        engine.stop()
+
+    assert lock_calls == []
+    assert alert_calls == []
+    assert snaps.list_snapshots() == []
+
+    # Now verify SHOULDER_SURF still locks immediately when both owner and unknown are present!
+    surf_locked = threading.Event()
+
+    class _SurfLocker(_SpyLocker):
+        def lock(self) -> LockResult:
+            surf_locked.set()
+            return super().lock()
+
+    surf_engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(
+            mode=GuardMode.SHOULDER_SURF,
+            shoulder_surf_streak=1,
+            interval=0.01,
+            lock_cooldown=60.0,
+        ),
+        recognizer=_OwnerRescuedRecognizer(),  # type: ignore[arg-type]
+        locker=_SurfLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "surf_snaps"),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(0.2),
+        annotate_preview=False,
+    )
+    surf_engine.start(armed=True)
+    try:
+        assert surf_locked.wait(timeout=3.0)
+        assert surf_engine.get_status().last_lock_reason == "shoulder_surf"
+    finally:
+        surf_engine.stop()

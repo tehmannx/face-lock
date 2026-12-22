@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from face_lock.i18n import SUPPORTED_LANGUAGES
 from face_lock.state_machine import GuardMode, StateMachineConfig
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,7 @@ class AppConfig:
     max_snapshots: int = 50
     camera_index: int = 0
     show_preview: bool = True
+    language: str = "auto"
     telegram_token: str = ""
     telegram_chat_id: str = ""
 
@@ -216,6 +218,12 @@ class AppConfig:
         self.max_snapshots = _check_int("max_snapshots", self.max_snapshots, minimum=1)
         self.camera_index = _check_int("camera_index", self.camera_index, minimum=0)
         self.show_preview = _check_bool("show_preview", self.show_preview)
+        self.language = _check_str("language", self.language).strip().lower()
+        if self.language not in ("auto", *SUPPORTED_LANGUAGES):
+            raise ConfigError(
+                f"Unsupported language {self.language!r}; expected 'auto' or one of "
+                f"{SUPPORTED_LANGUAGES}."
+            )
         self.telegram_token = _check_str("telegram_token", self.telegram_token).strip()
         self.telegram_chat_id = _check_str("telegram_chat_id", self.telegram_chat_id).strip()
 
@@ -249,6 +257,7 @@ class AppConfig:
             "max_snapshots": self.max_snapshots,
             "camera_index": self.camera_index,
             "show_preview": self.show_preview,
+            "language": self.language,
             "telegram_token": token_value,
             "telegram_chat_id": self.telegram_chat_id,
         }

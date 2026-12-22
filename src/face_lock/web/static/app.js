@@ -4,11 +4,7 @@
   const csrfMeta = document.querySelector('meta[name="facelock-csrf"]');
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
-  const MODE_LABELS = {
-    intruder_guard: "Intruder Guard",
-    shoulder_surf: "Shoulder-Surf Shield",
-    walk_away: "Walk-Away Auto-Lock",
-  };
+  const SUPPORTED_LANGS = ["en", "es", "de", "fr", "pt", "it"];
 
   // 3-Pose landmark-guided enrollment: Center (2x) -> Slight Left (2x) -> Slight Right (2x) = 6
   const SCAN_TOTAL = 6;
@@ -18,25 +14,16 @@
   const TG_DETECT_TIMEOUT_MS = 60000;
   const TG_BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,64}$/;
   const POSE_KEYS = ["left", "center", "right"];
-  const POSE_COPY = {
-    idle: {
-      prompt: "Look straight at the camera",
-      sub: "Click Start when your face is in the frame.",
-    },
-    center: {
-      prompt: "Look straight ahead",
-      sub: "Hold steady for a moment",
-    },
-    left: {
-      prompt: "Slowly turn slightly left",
-      sub: "Keep your eyes on the screen",
-    },
-    right: {
-      prompt: "Slowly turn slightly right",
-      sub: "Keep your eyes on the screen",
-    },
+
+  const POSE_COPY_KEYS = {
+    idle: { prompt: "enroll.prompt_idle", sub: "enroll.sub_idle" },
+    center: { prompt: "enroll.prompt_center", sub: "enroll.sub_center" },
+    left: { prompt: "enroll.prompt_left", sub: "enroll.sub_left" },
+    right: { prompt: "enroll.prompt_right", sub: "enroll.sub_right" },
   };
 
+  let translations = {};
+  let currentLang = "en";
   let currentStatus = null;
   let currentConfig = null;
   let activeTab = "guard";
@@ -60,12 +47,15 @@
   let scanRunning = false;
   let scanAbort = false;
   let scanCompleted = false;
+  let activeScanPose = "idle";
   let modalAutoCloseTimer = null;
 
-  // DOM refs: Views & Toast
+  // DOM refs: Views, Language selectors & Toast
   const toastEl = document.getElementById("toast");
   const onboardingView = document.getElementById("onboarding-view");
   const dashboardView = document.getElementById("dashboard-view");
+  const onboardLangSelect = document.getElementById("onboard-lang-select");
+  const settingsLangSelect = document.getElementById("settings-lang-select");
 
   // Onboarding refs
   const stepPill1 = document.getElementById("step-pill-1");
@@ -119,6 +109,7 @@
   const walkAwayInput = document.getElementById("walk-away-input");
 
   const activeModeSummary = document.getElementById("active-mode-summary");
+  const monitorLegend = document.getElementById("monitor-legend");
   const togglePreviewBtn = document.getElementById("toggle-preview-btn");
   const previewImg = document.getElementById("preview-img");
   const previewPlaceholder = document.getElementById("preview-placeholder");
@@ -182,6 +173,124 @@
   const modalStartScanBtn = document.getElementById("modal-start-scan-btn");
   const modalDoneBtn = document.getElementById("modal-done-btn");
 
+  // ================================================================
+  // i18n Helpers (strictly textContent / placeholder — zero innerHTML)
+  // ================================================================
+
+  function normalizeBrowserLang(raw) {
+    if (!raw || typeof raw !== "string") {
+      return "en";
+    }
+    const primary = raw.trim().toLowerCase().replace("_", "-").split("-")[0];
+    return SUPPORTED_LANGS.indexOf(primary) >= 0 ? primary : "en";
+  }
+
+  function t(key, params) {
+    let text = Object.prototype.hasOwnProperty.call(translations, key) ? translations[key] : key;
+    if (params && typeof params === "object") {
+      text = text.replace(/\{([A-Za-z0-9_]+)\}/g, function (match, name) {
+        return Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match;
+      });
+    }
+    return text;
+  }
+
+  function modeLabel(mode) {
+    const key = "mode." + mode;
+    return Object.prototype.hasOwnProperty.call(translations, key) ? t(key) : mode;
+  }
+
+  function cameraStateLabel(camState) {
+    const key = "monitor.camera_" + (camState || "idle");
+    return Object.prototype.hasOwnProperty.call(translations, key)
+      ? t(key)
+      : (camState || "idle").toUpperCase();
+  }
+
+  function lockReasonLabel(reason) {
+    if (!reason) {
+      return t("monitor.none");
+    }
+    const key = "monitor.reason_" + reason;
+    return Object.prototype.hasOwnProperty.call(translations, key)
+      ? t(key)
+      : reason.replace("_", " ");
+  }
+
+  function applyStaticTranslations() {
+    document.documentElement.lang = currentLang;
+    document.title = t("app.title");
+
+    document.querySelectorAll("[data-i18n]").forEach(function (el) {
+      const key = el.getAttribute("data-i18n");
+      if (key) {
+        el.textContent = t(key);
+      }
+    });
+
+    document.querySelectorAll("[data-i18n-placeholder]").forEach(function (el) {
+      const key = el.getAttribute("data-i18n-placeholder");
+      if (key) {
+        el.placeholder = t(key);
+      }
+    });
+
+    // Re-apply dynamic labels that depend on current state
+    togglePreviewBtn.textContent = previewVisible
+      ? t("monitor.hide_preview")
+      : t("monitor.show_preview");
+    updateToleranceBadge();
+
+    if (currentConfig) {
+      applyConfigPlaceholders(currentConfig);
+    }
+    if (currentStatus) {
+      renderStatus(currentStatus);
+    }
+    if (scanRunning) {
+      const mode = reenrollModalOpen ? "modal" : "onboarding";
+      setPoseHeadline(getScanUI(mode), activeScanPose);
+    }
+    if (inOnboardingStep2) {
+      onboardSaveContinueBtn.textContent =
+        currentConfig && currentConfig.tg_configured
+          ? t("onboarding.continue_dashboard")
+          : t("onboarding.save_continue");
+    }
+  }
+
+  async function loadLanguage(langCode, persist) {
+    const normalized = normalizeBrowserLang(langCode);
+    try {
+      const data = await apiRequest("GET", "/api/i18n?lang=" + encodeURIComponent(normalized));
+      currentLang = data.language || normalized;
+      translations = data.translations || {};
+      if (onboardLangSelect) {
+        onboardLangSelect.value = currentLang;
+      }
+      if (settingsLangSelect) {
+        settingsLangSelect.value = currentLang;
+      }
+      applyStaticTranslations();
+    } catch (_err) {
+      // Keep existing catalog on transient error.
+    }
+
+    if (persist) {
+      try {
+        const cfg = await apiRequest("POST", "/api/settings", { language: currentLang });
+        currentConfig = cfg;
+        showToast(t("settings.language_updated_toast"), false);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+  }
+
+  // ================================================================
+  // Utilities & HTTP
+  // ================================================================
+
   function showToast(message, isError) {
     toastEl.textContent = message;
     toastEl.className = "toast " + (isError ? "toast-err" : "toast-ok");
@@ -223,18 +332,41 @@
       }
     }
     if (!resp.ok) {
-      throw new Error(data.error || "Request failed (" + resp.status + ")");
+      const errMsg =
+        (data.error_code && localizedTelegramError(data.error_code, data.error)) ||
+        data.error ||
+        "Request failed (" + resp.status + ")";
+      throw new Error(errMsg);
     }
     return data;
   }
 
+  function localizedTelegramError(errorCode, fallbackMsg) {
+    if (errorCode) {
+      const map = {
+        timeout: "tg.err_timeout",
+        network: "tg.err_network",
+        invalid_token: "tg.err_invalid_token",
+        webhook_conflict: "tg.err_webhook_conflict",
+        missing_token: "tg.err_missing_token",
+        missing_creds: "tg.err_missing_creds",
+        api_error: "tg.err_api",
+      };
+      const key = map[errorCode];
+      if (key && Object.prototype.hasOwnProperty.call(translations, key)) {
+        return t(key);
+      }
+    }
+    return fallbackMsg || t("tg.detect_failed");
+  }
+
   function formatToleranceLabel(val) {
     const num = Number(val);
-    let label = "Balanced";
+    let label = t("settings.balanced");
     if (num <= 0.45) {
-      label = "Strict";
+      label = t("settings.strict");
     } else if (num >= 0.57) {
-      label = "Lenient";
+      label = t("settings.lenient");
     }
     return num.toFixed(2) + " · " + label;
   }
@@ -260,6 +392,10 @@
       refreshSnapshots();
     }
   }
+
+  // ================================================================
+  // 3-Zone Landmark Enrollment UI
+  // ================================================================
 
   function getScanUI(mode) {
     if (mode === "onboarding") {
@@ -297,9 +433,10 @@
   }
 
   function setPoseHeadline(ui, poseKey) {
-    const copy = POSE_COPY[poseKey] || POSE_COPY.idle;
-    ui.promptEl.textContent = copy.prompt;
-    ui.subEl.textContent = copy.sub;
+    activeScanPose = poseKey || "idle";
+    const keys = POSE_COPY_KEYS[activeScanPose] || POSE_COPY_KEYS.idle;
+    ui.promptEl.textContent = t(keys.prompt);
+    ui.subEl.textContent = t(keys.sub);
   }
 
   function setScanProgress(ui, count, total) {
@@ -403,19 +540,19 @@
 
   function updateFaceBadge(badgeEl, faceCount) {
     if (faceCount === null || faceCount === undefined) {
-      badgeEl.textContent = "Starting camera…";
+      badgeEl.textContent = t("enroll.badge_starting");
       badgeEl.className = "face-badge badge-neutral";
     } else if (faceCount === 1) {
-      badgeEl.textContent = "Face detected ✓";
+      badgeEl.textContent = t("enroll.badge_detected");
       badgeEl.className = "face-badge badge-ok";
     } else if (faceCount === 0) {
-      badgeEl.textContent = "Center your face";
+      badgeEl.textContent = t("enroll.badge_center_face");
       badgeEl.className = "face-badge badge-warn";
     } else if (typeof faceCount === "number" && faceCount > 1) {
-      badgeEl.textContent = "Only 1 person in frame";
+      badgeEl.textContent = t("enroll.badge_multi_face");
       badgeEl.className = "face-badge badge-err";
     } else {
-      badgeEl.textContent = "Starting camera…";
+      badgeEl.textContent = t("enroll.badge_starting");
       badgeEl.className = "face-badge badge-neutral";
     }
   }
@@ -428,10 +565,10 @@
     const ui = getScanUI("onboarding");
     resetPoseGauge(ui);
     setPoseHeadline(ui, "idle");
-    ui.badgeEl.textContent = "Starting camera…";
+    ui.badgeEl.textContent = t("enroll.badge_starting");
     ui.badgeEl.className = "face-badge badge-neutral";
     ui.startBtn.disabled = false;
-    ui.startBtn.textContent = "Start Face Scan";
+    ui.startBtn.textContent = t("onboarding.start_scan");
     try {
       await apiRequest("POST", "/api/enrollment/start", {});
     } catch (err) {
@@ -456,11 +593,10 @@
       stepPill2.className = "step-pill active";
       onboardStep1.classList.add("hidden");
       onboardStep2.classList.remove("hidden");
-      if (currentConfig && currentConfig.tg_configured) {
-        onboardSaveContinueBtn.textContent = "Continue to Dashboard";
-      } else {
-        onboardSaveContinueBtn.textContent = "Save & Open Dashboard";
-      }
+      onboardSaveContinueBtn.textContent =
+        currentConfig && currentConfig.tg_configured
+          ? t("onboarding.continue_dashboard")
+          : t("onboarding.save_continue");
     }
   }
 
@@ -487,35 +623,41 @@
 
     const state = st.state || "disarmed";
     const pillMap = {
-      armed: { text: "ARMED", cls: "pill pill-armed" },
-      disarmed: { text: "DISARMED", cls: "pill pill-disarmed" },
-      locked: { text: "LOCKED", cls: "pill pill-locked" },
-      enrolling: { text: "SCANNING", cls: "pill pill-enrolling" },
-      camera_error: { text: "CAMERA ERROR", cls: "pill pill-error" },
+      armed: { text: t("status.armed"), cls: "pill pill-armed" },
+      disarmed: { text: t("status.disarmed"), cls: "pill pill-disarmed" },
+      locked: { text: t("status.locked"), cls: "pill pill-locked" },
+      enrolling: { text: t("status.enrolling"), cls: "pill pill-enrolling" },
+      camera_error: { text: t("status.camera_error"), cls: "pill pill-error" },
     };
     const pillInfo = pillMap[state] || pillMap.disarmed;
     statusPill.textContent = pillInfo.text;
     statusPill.className = pillInfo.cls;
 
     if (st.armed) {
-      armToggleBtn.textContent = "Disarm";
+      armToggleBtn.textContent = t("action.stop_protection");
       armToggleBtn.className = "btn btn-danger";
       armToggleBtn.disabled = false;
     } else {
-      armToggleBtn.textContent = "Arm Guard";
+      armToggleBtn.textContent = t("action.start_protection");
       armToggleBtn.className = "btn btn-primary";
       armToggleBtn.disabled = Boolean(st.enrolling);
     }
 
-    const modeLabel = MODE_LABELS[st.mode] || st.mode;
-    activeModeSummary.textContent =
-      "Mode: " + modeLabel + " · Camera " + (st.camera_state || "idle");
-    metricCamera.textContent = (st.camera_state || "idle").toUpperCase();
+    const activeCamLabel = cameraStateLabel(st.camera_state);
+    activeModeSummary.textContent = t("monitor.summary", {
+      mode: modeLabel(st.mode),
+      camera: activeCamLabel,
+    });
+    metricCamera.textContent = activeCamLabel;
     metricStreak.textContent =
       String(st.unknown_streak || 0) + " / " + String(st.streak_limit || 2);
-    metricLastLock.textContent = st.last_lock_reason
-      ? st.last_lock_reason.replace("_", " ")
-      : "None";
+    metricLastLock.textContent = lockReasonLabel(st.last_lock_reason);
+
+    // Show localized You / Unknown legend pill only when armed monitoring preview is active.
+    const showLegend = Boolean(
+      st.enrolled && st.camera_state === "active" && !st.paused_for_lock && previewVisible
+    );
+    monitorLegend.classList.toggle("hidden", !showLegend);
 
     modeCards.forEach(function (card) {
       const active = card.getAttribute("data-mode") === st.mode;
@@ -525,17 +667,20 @@
     walkAwayInline.classList.toggle("hidden", st.mode !== "walk_away");
 
     if (st.tg_configured) {
-      tgStatusPill.textContent = "Configured";
+      tgStatusPill.textContent = t("tg.status_configured");
       tgStatusPill.className = "pill pill-armed";
     } else {
-      tgStatusPill.textContent = "Off";
+      tgStatusPill.textContent = t("tg.status_off");
       tgStatusPill.className = "pill pill-muted";
     }
 
     if (st.enrolled) {
-      profileCountPill.textContent = "Enrolled (" + st.encodings_count + " samples)";
-      profileSummary.textContent =
-        st.encodings_count + " local face encodings stored in ~/.face_lock/encodings.npz.";
+      profileCountPill.textContent = t("profile.enrolled_count", {
+        count: st.encodings_count,
+      });
+      profileSummary.textContent = t("profile.summary_count", {
+        count: st.encodings_count,
+      });
     }
 
     // Live single-face status badge & yaw gauge during onboarding or re-enroll modal
@@ -562,7 +707,7 @@
     if (!events.length) {
       const li = document.createElement("li");
       li.className = "activity-empty";
-      li.textContent = "No activity recorded yet.";
+      li.textContent = t("monitor.activity_empty");
       activityList.appendChild(li);
       return;
     }
@@ -584,6 +729,20 @@
     });
   }
 
+  function applyConfigPlaceholders(cfg) {
+    if (cfg.tg_token_set && cfg.tg_token_masked) {
+      const ph = t("tg.bot_token_saved_placeholder", { masked: cfg.tg_token_masked });
+      tgTokenInput.placeholder = ph;
+      onboardTgToken.placeholder = ph;
+      clearTgBtn.classList.remove("hidden");
+    } else {
+      const ph = t("tg.bot_token_placeholder");
+      tgTokenInput.placeholder = ph;
+      onboardTgToken.placeholder = ph;
+      clearTgBtn.classList.add("hidden");
+    }
+  }
+
   function applyConfigToForm(cfg) {
     currentConfig = cfg;
     toleranceSlider.value = String(cfg.tolerance);
@@ -598,16 +757,7 @@
     tgTokenInput.value = "";
     onboardTgChat.value = cfg.tg_chat_id || "";
     onboardTgToken.value = "";
-    if (cfg.tg_token_set && cfg.tg_token_masked) {
-      const ph = "Saved (" + cfg.tg_token_masked + ")";
-      tgTokenInput.placeholder = ph;
-      onboardTgToken.placeholder = ph;
-      clearTgBtn.classList.remove("hidden");
-    } else {
-      tgTokenInput.placeholder = "123456789:ABCdef...";
-      onboardTgToken.placeholder = "123456789:ABCdef...";
-      clearTgBtn.classList.add("hidden");
-    }
+    applyConfigPlaceholders(cfg);
   }
 
   function formatSnapshotStamp(filename) {
@@ -634,7 +784,7 @@
       if (!list.length) {
         const p = document.createElement("p");
         p.className = "empty-state";
-        p.textContent = "No intruder snapshots captured yet.";
+        p.textContent = t("snapshots.empty");
         snapshotsGrid.appendChild(p);
         return;
       }
@@ -657,7 +807,7 @@
         snapshotsGrid.appendChild(card);
       });
     } catch (err) {
-      showToast("Failed to load snapshots: " + err.message, true);
+      showToast(t("snapshots.load_error", { error: err.message }), true);
     }
   }
 
@@ -697,15 +847,17 @@
       if (!previewVisible) {
         previewImg.classList.add("hidden");
         previewPlaceholder.classList.remove("hidden");
-        previewPlaceholderText.textContent = "Preview hidden.";
+        previewPlaceholderText.textContent = t("monitor.preview_hidden");
+        monitorLegend.classList.add("hidden");
         return;
       }
       if (currentStatus.camera_state === "idle" || currentStatus.camera_state === "paused") {
         previewImg.classList.add("hidden");
         previewPlaceholder.classList.remove("hidden");
         previewPlaceholderText.textContent = currentStatus.paused_for_lock
-          ? "Screen locked — camera paused until unlock."
-          : "Camera idle — arm protection to start monitoring.";
+          ? t("monitor.preview_locked")
+          : t("monitor.preview_idle");
+        monitorLegend.classList.add("hidden");
         return;
       }
       shouldFetch = true;
@@ -751,10 +903,9 @@
     scanAbort = false;
     scanCompleted = false;
     ui.startBtn.disabled = true;
-    ui.startBtn.textContent = "Scanning…";
+    ui.startBtn.textContent = t("onboarding.scanning");
 
     try {
-      // Ensure enrollment session is active (e.g. if retrying after an error).
       if (!currentStatus || !currentStatus.enrolling) {
         const started = await apiRequest("POST", "/api/enrollment/start", {});
         renderPoseGauge(ui, started, true);
@@ -767,7 +918,7 @@
         renderPoseGauge(ui, currentStatus.enrollment, true);
       }
       setPoseHeadline(ui, activePose);
-      ui.badgeEl.textContent = "Hold steady…";
+      ui.badgeEl.textContent = t("enroll.badge_hold_steady");
       ui.badgeEl.className = "face-badge badge-neutral";
 
       while (!scanAbort && activePose) {
@@ -800,34 +951,31 @@
             break;
           }
           if (res.target_pose !== activePose) {
-            // Calm single transition only when a pose zone finishes.
             activePose = res.target_pose;
             setPoseHeadline(ui, activePose);
-            ui.badgeEl.textContent = "Pose captured ✓";
+            ui.badgeEl.textContent = t("enroll.badge_pose_captured");
             ui.badgeEl.className = "face-badge badge-ok";
           } else {
-            ui.badgeEl.textContent = "Hold steady…";
+            ui.badgeEl.textContent = t("enroll.badge_hold_steady");
             ui.badgeEl.className = "face-badge badge-ok";
           }
         } else if (res.status === "wrong_pose") {
-          // Stay calm — no red banner; guide smoothly with the live yaw dot & active zone.
           if (activePose === "center") {
-            ui.badgeEl.textContent = "Look straight ahead";
+            ui.badgeEl.textContent = t("enroll.badge_look_center");
           } else if (activePose === "left") {
-            ui.badgeEl.textContent = "Turn slightly left into zone";
+            ui.badgeEl.textContent = t("enroll.badge_turn_left");
           } else {
-            ui.badgeEl.textContent = "Turn slightly right into zone";
+            ui.badgeEl.textContent = t("enroll.badge_turn_right");
           }
           ui.badgeEl.className = "face-badge badge-neutral";
         } else if (res.status === "multiple_faces") {
-          // Keep main headline untouched; update only the small status pill.
-          ui.badgeEl.textContent = "Only 1 person in frame";
+          ui.badgeEl.textContent = t("enroll.badge_multi_face");
           ui.badgeEl.className = "face-badge badge-err";
         } else if (res.status === "no_face") {
-          ui.badgeEl.textContent = "Turn slightly back — keep both eyes visible";
+          ui.badgeEl.textContent = t("enroll.badge_no_face");
           ui.badgeEl.className = "face-badge badge-warn";
         } else {
-          ui.badgeEl.textContent = "Hold steady…";
+          ui.badgeEl.textContent = t("enroll.badge_hold_steady");
           ui.badgeEl.className = "face-badge badge-neutral";
         }
 
@@ -838,7 +986,7 @@
         return;
       }
 
-      ui.badgeEl.textContent = "Saving face profile…";
+      ui.badgeEl.textContent = t("enroll.badge_saving");
       ui.badgeEl.className = "face-badge badge-neutral";
 
       await apiRequest("POST", "/api/enrollment/complete", {});
@@ -850,15 +998,15 @@
         await pollStatus();
         showOnboardingStep(2);
       } else {
-        ui.promptEl.textContent = "Face Profile Updated ✓";
-        ui.subEl.textContent = "Your new face encodings are active.";
-        ui.badgeEl.textContent = "Ready to arm";
+        ui.promptEl.textContent = t("enroll.updated_title");
+        ui.subEl.textContent = t("enroll.updated_sub");
+        ui.badgeEl.textContent = t("enroll.ready_to_start");
         ui.badgeEl.className = "face-badge badge-ok";
         modalStartScanBtn.classList.add("hidden");
         cancelReenrollBtn.classList.add("hidden");
         modalDoneBtn.classList.remove("hidden");
         await pollStatus();
-        showToast("Face Profile Updated ✓", false);
+        showToast(t("enroll.updated_title"), false);
         if (modalAutoCloseTimer) {
           clearTimeout(modalAutoCloseTimer);
         }
@@ -871,9 +1019,9 @@
       }
     } catch (err) {
       if (!scanAbort) {
-        showToast("Scan error: " + err.message, true);
+        showToast(t("enroll.scan_error", { error: err.message }), true);
         ui.startBtn.disabled = false;
-        ui.startBtn.textContent = "Retry Face Scan";
+        ui.startBtn.textContent = t("onboarding.retry_scan");
       }
     } finally {
       scanRunning = false;
@@ -892,13 +1040,13 @@
     const ui = getScanUI("modal");
     resetPoseGauge(ui);
     setPoseHeadline(ui, "idle");
-    ui.badgeEl.textContent = "Starting camera…";
+    ui.badgeEl.textContent = t("enroll.badge_starting");
     ui.badgeEl.className = "face-badge badge-neutral";
     modalPreviewImg.classList.add("hidden");
     modalPreviewPlaceholder.classList.remove("hidden");
     modalStartScanBtn.classList.remove("hidden");
     modalStartScanBtn.disabled = false;
-    modalStartScanBtn.textContent = "Start Face Scan";
+    modalStartScanBtn.textContent = t("onboarding.start_scan");
     cancelReenrollBtn.classList.remove("hidden");
     modalDoneBtn.classList.add("hidden");
 
@@ -911,7 +1059,7 @@
     } catch (err) {
       reenrollModalOpen = false;
       reenrollModal.classList.add("hidden");
-      showToast("Could not open camera: " + err.message, true);
+      showToast(t("enroll.camera_open_error", { error: err.message }), true);
     }
   }
 
@@ -933,6 +1081,10 @@
     }
     await pollStatus();
   }
+
+  // ================================================================
+  // Telegram Auto-Detect & Live Test Helpers
+  // ================================================================
 
   function getTelegramUI(context) {
     if (context === "onboarding") {
@@ -976,7 +1128,7 @@
       const ui = getTelegramUI(ctx);
       if (ui.detectBtn) {
         ui.detectBtn.disabled = false;
-        ui.detectBtn.textContent = "Auto-Detect Chat ID";
+        ui.detectBtn.textContent = t("tg.detect_btn");
       }
       if (clearBox && (prevContext === null || prevContext === ctx)) {
         clearTelegramDetectBox(ui.detectBox);
@@ -992,8 +1144,8 @@
       const msg = document.createElement("span");
       msg.textContent =
         opts && opts.botUsername
-          ? "Waiting for you to tap Start…"
-          : (opts && opts.message) || "Open your bot in Telegram, tap Start, and send any message.";
+          ? t("tg.detect_waiting_msg")
+          : (opts && opts.message) || t("tg.waiting_for_message");
       box.appendChild(msg);
 
       const actions = document.createElement("div");
@@ -1004,13 +1156,13 @@
         link.href = "https://t.me/" + opts.botUsername;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = "Open @" + opts.botUsername + " in Telegram";
+        link.textContent = t("tg.detect_open_bot", { username: opts.botUsername });
         actions.appendChild(link);
       }
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.className = "btn btn-ghost btn-sm";
-      stopBtn.textContent = "Stop";
+      stopBtn.textContent = t("tg.detect_stop");
       stopBtn.addEventListener("click", function () {
         stopTelegramDetect(true);
       });
@@ -1021,13 +1173,15 @@
 
     if (kind === "found") {
       box.className = "detect-box detect-ok";
-      const label = opts && opts.chatLabel ? " (" + opts.chatLabel + ")" : "";
-      box.textContent = "Chat ID detected ✓" + label;
+      box.textContent =
+        opts && opts.chatLabel
+          ? t("tg.detect_found_label", { label: opts.chatLabel })
+          : t("tg.detect_found");
       return;
     }
 
     box.className = "detect-box " + (kind === "warn" ? "detect-warn" : "detect-err");
-    box.textContent = (opts && opts.message) || "Could not auto-detect Chat ID.";
+    box.textContent = (opts && opts.message) || t("tg.detect_failed");
   }
 
   async function startTelegramDetect(context) {
@@ -1037,7 +1191,7 @@
     const deadline = Date.now() + TG_DETECT_TIMEOUT_MS;
     tgDetectActiveContext = context;
     ui.detectBtn.disabled = true;
-    ui.detectBtn.textContent = "Checking…";
+    ui.detectBtn.textContent = t("tg.detect_checking");
     ui.feedbackEl.textContent = "";
     ui.feedbackEl.className = "feedback-text";
 
@@ -1080,7 +1234,7 @@
       }
 
       if (res.status === "waiting_for_message") {
-        ui.detectBtn.textContent = "Waiting…";
+        ui.detectBtn.textContent = t("tg.detect_waiting_btn");
         renderTelegramDetectBox(ui, "waiting", {
           botUsername: res.bot_username || "",
           message: res.message || "",
@@ -1088,8 +1242,7 @@
         if (Date.now() >= deadline) {
           stopTelegramDetect(false);
           renderTelegramDetectBox(ui, "warn", {
-            message:
-              "Timed out waiting for a message. Tap Start in your bot and click Auto-Detect Chat ID again.",
+            message: t("tg.detect_timeout_msg"),
           });
           return;
         }
@@ -1098,9 +1251,10 @@
       }
 
       stopTelegramDetect(false);
-      const kind = res.status === "missing_token" || res.status === "webhook_conflict" ? "warn" : "error";
+      const kind =
+        res.status === "missing_token" || res.status === "webhook_conflict" ? "warn" : "error";
       renderTelegramDetectBox(ui, kind, {
-        message: res.message || "Could not auto-detect Chat ID.",
+        message: localizedTelegramError(res.error_code || res.status, res.message),
       });
     }
 
@@ -1110,7 +1264,7 @@
   async function runTelegramTest(context) {
     const ui = getTelegramUI(context);
     ui.testBtn.disabled = true;
-    ui.testBtn.textContent = "Sending…";
+    ui.testBtn.textContent = t("tg.sending");
     ui.feedbackEl.textContent = "";
     ui.feedbackEl.className = "feedback-text";
     try {
@@ -1124,20 +1278,32 @@
         payload.tg_chat_id = rawChat;
       }
       await apiRequest("POST", "/api/telegram/test", payload);
-      ui.feedbackEl.textContent = "Test alert delivered ✓";
+      ui.feedbackEl.textContent = t("tg.test_delivered");
       ui.feedbackEl.className = "feedback-text feedback-ok";
     } catch (err) {
       ui.feedbackEl.textContent = err.message;
       ui.feedbackEl.className = "feedback-text feedback-err";
     } finally {
       ui.testBtn.disabled = false;
-      ui.testBtn.textContent = "Send Test Alert";
+      ui.testBtn.textContent = t("tg.send_test");
     }
   }
 
   // ================================================================
   // Event Listeners
   // ================================================================
+
+  if (onboardLangSelect) {
+    onboardLangSelect.addEventListener("change", function () {
+      loadLanguage(onboardLangSelect.value, true);
+    });
+  }
+
+  if (settingsLangSelect) {
+    settingsLangSelect.addEventListener("change", function () {
+      loadLanguage(settingsLangSelect.value, true);
+    });
+  }
 
   onboardStartScanBtn.addEventListener("click", function () {
     runGuidedScan("onboarding");
@@ -1161,13 +1327,13 @@
         payload.tg_token = rawToken;
       }
       if (payload.tg_chat_id || payload.tg_token) {
-        const cfg = await apiRequest("POST", "/api/config", payload);
+        const cfg = await apiRequest("POST", "/api/settings", payload);
         applyConfigToForm(cfg);
       }
       inOnboardingStep2 = false;
       await pollStatus();
       setActiveTab("guard");
-      showToast("FaceLock is ready — click Arm Guard whenever you want protection.", false);
+      showToast(t("onboarding.ready_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -1194,11 +1360,11 @@
       if (currentStatus && currentStatus.armed) {
         const st = await apiRequest("POST", "/api/disarm", {});
         renderStatus(st);
-        showToast("Guard disarmed.", false);
+        showToast(t("monitor.stopped_toast"), false);
       } else {
         const st = await apiRequest("POST", "/api/arm", {});
         renderStatus(st);
-        showToast("Guard armed.", false);
+        showToast(t("monitor.started_toast"), false);
       }
     } catch (err) {
       showToast(err.message, true);
@@ -1212,7 +1378,12 @@
 
   togglePreviewBtn.addEventListener("click", function () {
     previewVisible = !previewVisible;
-    togglePreviewBtn.textContent = previewVisible ? "Hide Preview" : "Show Preview";
+    togglePreviewBtn.textContent = previewVisible
+      ? t("monitor.hide_preview")
+      : t("monitor.show_preview");
+    if (currentStatus) {
+      renderStatus(currentStatus);
+    }
     pollPreview();
   });
 
@@ -1227,10 +1398,10 @@
         payload.walk_away_seconds = Number(walkAwayInput.value) || 30;
       }
       try {
-        const cfg = await apiRequest("POST", "/api/config", payload);
+        const cfg = await apiRequest("POST", "/api/settings", payload);
         applyConfigToForm(cfg);
         await pollStatus();
-        showToast("Switched mode to " + (MODE_LABELS[mode] || mode) + ".", false);
+        showToast(t("mode.switched_toast", { mode: modeLabel(mode) }), false);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -1239,11 +1410,11 @@
 
   walkAwayInput.addEventListener("change", async function () {
     try {
-      const cfg = await apiRequest("POST", "/api/config", {
+      const cfg = await apiRequest("POST", "/api/settings", {
         walk_away_seconds: Number(walkAwayInput.value),
       });
       applyConfigToForm(cfg);
-      showToast("Updated walk-away timeout.", false);
+      showToast(t("mode.walk_away_updated_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1254,7 +1425,7 @@
   saveSettingsBtn.addEventListener("click", async function () {
     saveSettingsBtn.disabled = true;
     try {
-      const cfg = await apiRequest("POST", "/api/config", {
+      const cfg = await apiRequest("POST", "/api/settings", {
         tolerance: Number(toleranceSlider.value),
         streak_limit: Number(streakInput.value),
         shoulder_surf_streak: Number(surfStreakInput.value),
@@ -1264,7 +1435,7 @@
       });
       applyConfigToForm(cfg);
       await pollStatus();
-      showToast("Settings saved.", false);
+      showToast(t("settings.saved_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -1281,10 +1452,10 @@
       if (rawToken) {
         payload.tg_token = rawToken;
       }
-      const cfg = await apiRequest("POST", "/api/config", payload);
+      const cfg = await apiRequest("POST", "/api/settings", payload);
       applyConfigToForm(cfg);
       await pollStatus();
-      showToast("Telegram settings saved.", false);
+      showToast(t("tg.saved_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -1293,15 +1464,15 @@
   });
 
   clearTgBtn.addEventListener("click", async function () {
-    if (!window.confirm("Remove the saved Telegram bot token?")) {
+    if (!window.confirm(t("tg.clear_confirm"))) {
       return;
     }
     stopTelegramDetect(true);
     try {
-      const cfg = await apiRequest("POST", "/api/config", { clear_tg_token: true });
+      const cfg = await apiRequest("POST", "/api/settings", { clear_tg_token: true });
       applyConfigToForm(cfg);
       await pollStatus();
-      showToast("Telegram bot token cleared.", false);
+      showToast(t("tg.cleared_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1330,7 +1501,7 @@
   });
 
   resetFaceBtn.addEventListener("click", async function () {
-    if (!window.confirm("Delete your saved face profile and return to Face Setup?")) {
+    if (!window.confirm(t("profile.reset_confirm"))) {
       return;
     }
     stopTelegramDetect(true);
@@ -1339,7 +1510,7 @@
       onboardingCameraStarted = false;
       inOnboardingStep2 = false;
       await pollStatus();
-      showToast("Face profile deleted.", false);
+      showToast(t("profile.deleted_toast"), false);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1348,13 +1519,13 @@
   refreshSnapsBtn.addEventListener("click", refreshSnapshots);
 
   clearSnapsBtn.addEventListener("click", async function () {
-    if (!window.confirm("Delete all stored intruder snapshots?")) {
+    if (!window.confirm(t("snapshots.clear_confirm"))) {
       return;
     }
     try {
       const res = await apiRequest("DELETE", "/api/snapshots");
       await refreshSnapshots();
-      showToast("Cleared " + (res.deleted || 0) + " snapshot(s).", false);
+      showToast(t("snapshots.cleared_toast", { count: res.deleted || 0 }), false);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1377,12 +1548,18 @@
 
   // Initial load & self-scheduling polling loops
   async function init() {
+    let initialLang = normalizeBrowserLang(navigator.language || "en");
     try {
       const cfg = await apiRequest("GET", "/api/config");
       applyConfigToForm(cfg);
+      if (cfg.language && cfg.language !== "auto") {
+        initialLang = cfg.language;
+      }
     } catch (err) {
-      showToast("Failed to load config: " + err.message, true);
+      showToast(t("settings.config_load_error", { error: err.message }), true);
     }
+
+    await loadLanguage(initialLang, false);
     await pollStatus();
     await refreshSnapshots();
     await pollPreview();

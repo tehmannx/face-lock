@@ -37,6 +37,7 @@ from face_lock.enrollment import (
     classify_pose,
     estimate_head_yaw,
 )
+from face_lock.i18n import resolve_language, translate
 from face_lock.lockers import ScreenLocker, UnsupportedPlatformError, get_screen_locker
 from face_lock.monitor import (
     MonitorEngine,
@@ -165,6 +166,45 @@ def _annotate_enrollment_preview(
     return annotated
 
 
+def _annotate_monitor_preview(
+    frame_bgr: np.ndarray,
+    detections: tuple[tuple[tuple[int, int, int, int], bool], ...],
+) -> np.ndarray:
+    """Mirror a live monitor frame and draw crisp color-coded bounding boxes only.
+
+    Uses emerald BGR ``(129, 185, 16)`` for recognized owner and red ``(68, 68, 239)``
+    for unrecognized faces, with zero text overlays so every UI language renders cleanly.
+    """
+    try:
+        import cv2
+
+        mirrored = cv2.flip(frame_bgr, 1)
+    except Exception:
+        mirrored = frame_bgr[:, ::-1, :].copy()
+
+    if not detections:
+        return mirrored
+
+    try:
+        import cv2
+    except Exception:
+        return mirrored
+
+    height, width = mirrored.shape[:2]
+    if width <= 0 or height <= 0:
+        return mirrored
+
+    annotated = mirrored.copy()
+    for (top, right, bottom, left), is_known in detections:
+        m_left = max(0, min(width - 1, width - int(right)))
+        m_right = max(0, min(width - 1, width - int(left)))
+        m_top = max(0, min(height - 1, int(top)))
+        m_bottom = max(0, min(height - 1, int(bottom)))
+        color = (129, 185, 16) if is_known else (68, 68, 239)
+        cv2.rectangle(annotated, (m_left, m_top), (m_right, m_bottom), color, 2)
+    return annotated
+
+
 class FaceLockController:
     """Central coordinator shared by the local web UI and system tray."""
 
@@ -287,8 +327,15 @@ class FaceLockController:
         return TelegramNotifier(
             token=active.telegram_token,
             chat_id=active.telegram_chat_id,
+            language=resolve_language(active.language),
             urlopen=self._urlopen,
         )
+
+    def get_resolved_language(self) -> str:
+        """Return the active resolved UI/tray/Telegram language code."""
+        with self._op_lock:
+            configured = self._config.language
+        return resolve_language(configured)
 
     def _reload_encodings_locked(self) -> int:
         legacy = LEGACY_ENCODINGS_PATH if self._encodings_path == DEFAULT_ENCODINGS_PATH else None
@@ -404,7 +451,7 @@ class FaceLockController:
             on_event=self._handle_monitor_event,
             clock=self._clock,
             camera_factory=self._camera_factory,
-            annotate_preview=self._annotate_preview,
+            annotate_preview=False,
         )
 
     # ------------------------------------------------------------------
@@ -495,6 +542,8 @@ class FaceLockController:
             "last_lock_reason": last_lock_reason,
             "last_lock_time": last_lock_time,
             "last_error": last_error,
+            "language": cfg.language,
+            "resolved_language": resolve_language(cfg.language),
             "tg_configured": bool(cfg.telegram_token and cfg.telegram_chat_id),
             "tg_token_masked": mask_token(cfg.telegram_token),
             "tg_chat_id": cfg.telegram_chat_id,
@@ -585,7 +634,15 @@ class FaceLockController:
         if engine is None:
             return None
 
-        return engine.get_latest_jpeg(quality=80)
+        frame, detections = engine.get_latest_frame_and_detections()
+        if frame is None:
+            return None
+        annotated_monitor = (
+            _annotate_monitor_preview(frame, detections)
+            if self._annotate_preview
+            else frame
+        )
+        return _encode_jpeg(annotated_monitor, quality=80)
 
     # ------------------------------------------------------------------
     # Arm / Disarm / Mode
@@ -653,6 +710,8 @@ class FaceLockController:
             "lock_cooldown": cfg.lock_cooldown,
             "max_snapshots": cfg.max_snapshots,
             "camera_index": cfg.camera_index,
+            "language": cfg.language,
+            "resolved_language": resolve_language(cfg.language),
             "tg_configured": bool(cfg.telegram_token and cfg.telegram_chat_id),
             "tg_token_set": bool(cfg.telegram_token),
             "tg_token_masked": mask_token(cfg.telegram_token),
@@ -687,6 +746,8 @@ class FaceLockController:
                 candidate.max_snapshots = payload["max_snapshots"]
             if "camera_index" in payload:
                 candidate.camera_index = payload["camera_index"]
+            if "language" in payload:
+                candidate.language = payload["language"]
 
             if "tg_chat_id" in payload:
                 candidate.telegram_chat_id = payload["tg_chat_id"]
@@ -734,23 +795,24 @@ class FaceLockController:
         if token_override is not None and not isinstance(token_override, str):
             raise ConfigError("tg_token must be a string.")
 
+        with self._op_lock:
+            saved_token = self._config.telegram_token.strip()
+            lang = resolve_language(self._config.language)
+
         cleaned_override = token_override.strip() if token_override else ""
-        if cleaned_override:
-            effective_token = cleaned_override
-        else:
-            with self._op_lock:
-                effective_token = self._config.telegram_token.strip()
+        effective_token = cleaned_override if cleaned_override else saved_token
 
         if not effective_token:
             return {
                 "ok": False,
                 "status": "missing_token",
-                "message": "Paste your Bot Token first.",
+                "error_code": "missing_token",
+                "message": translate("tg.err_missing_token", lang=lang),
             }
 
         if self._chat_discoverer is not None:
             return self._chat_discoverer(effective_token)
-        return discover_telegram_chat(effective_token, urlopen=self._urlopen)
+        return discover_telegram_chat(effective_token, language=lang, urlopen=self._urlopen)
 
     def send_telegram_test(
         self,
@@ -767,6 +829,7 @@ class FaceLockController:
         with self._op_lock:
             saved_token = self._config.telegram_token.strip()
             saved_chat_id = self._config.telegram_chat_id.strip()
+            lang = resolve_language(self._config.language)
 
         effective_token = (
             token_override.strip() if (token_override and token_override.strip()) else saved_token
@@ -779,6 +842,7 @@ class FaceLockController:
         notifier = TelegramNotifier(
             token=effective_token,
             chat_id=effective_chat_id,
+            language=lang,
             urlopen=self._urlopen,
         )
         result = notifier.send_test_alert()
