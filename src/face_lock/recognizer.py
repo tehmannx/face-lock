@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import importlib
 import math
+import sys
 import threading
+import types
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from face_lock.runtime import is_frozen, resolve_bundled_resource
 
 # Serialize all dlib / face_recognition model calls across threads because dlib's
 # global HOG detector, 68-point/5-point shape predictors, and ResNet face encoder
@@ -31,6 +36,59 @@ class FaceEngineImportError(RuntimeError):
     """Raised when dlib / face_recognition_models / face_recognition cannot be imported."""
 
 
+_FACE_MODEL_LOCATORS: tuple[tuple[str, str], ...] = (
+    ("pose_predictor_model_location", "shape_predictor_68_face_landmarks.dat"),
+    ("pose_predictor_five_point_model_location", "shape_predictor_5_face_landmarks.dat"),
+    ("face_recognition_model_location", "dlib_face_recognition_resnet_model_v1.dat"),
+    ("cnn_face_detector_model_location", "mmod_human_face_detector.dat"),
+)
+
+
+def _resolve_frozen_model_paths() -> dict[str, Path] | None:
+    """Resolve all 4 ``face_recognition_models`` ``.dat`` files inside ``_MEIPASS``."""
+    resolved: dict[str, Path] = {}
+    for attr_name, filename in _FACE_MODEL_LOCATORS:
+        candidate = resolve_bundled_resource("face_recognition_models", "models", filename)
+        if candidate is None or not candidate.is_file():
+            return None
+        resolved[attr_name] = candidate
+    return resolved
+
+
+def _make_static_locator(path_str: str) -> Any:
+    def _locate() -> str:
+        return path_str
+
+    return _locate
+
+
+def _ensure_frozen_face_models(models_mod: Any) -> None:
+    """Ensure ``face_recognition_models`` locators point to existing ``.dat`` files when frozen."""
+    if not is_frozen():
+        return
+
+    for attr_name, filename in _FACE_MODEL_LOCATORS:
+        locator = getattr(models_mod, attr_name, None)
+        valid_existing = False
+        if callable(locator):
+            try:
+                candidate_path = Path(locator())
+                valid_existing = candidate_path.is_file()
+            except Exception:
+                valid_existing = False
+        if valid_existing:
+            continue
+
+        bundled = resolve_bundled_resource("face_recognition_models", "models", filename)
+        if bundled is not None and bundled.is_file():
+            setattr(models_mod, attr_name, _make_static_locator(str(bundled)))
+        else:
+            raise FaceEngineImportError(
+                f"Bundled face recognition model file {filename!r} is missing from the "
+                "application bundle."
+            )
+
+
 def load_face_recognition_module() -> Any:
     """Import ``face_recognition`` safely, checking ``face_recognition_models`` first.
 
@@ -46,13 +104,23 @@ def load_face_recognition_module() -> Any:
                 message=r"pkg_resources is deprecated.*",
                 category=UserWarning,
             )
-            importlib.import_module("face_recognition_models")
+            models_mod = importlib.import_module("face_recognition_models")
     except Exception as exc:
-        raise FaceEngineImportError(
-            "Failed to import `face_recognition_models` (required by `face_recognition`). "
-            "Ensure `face-recognition-models` and `setuptools<81` (for `pkg_resources`) "
-            f"are installed. Original error: {type(exc).__name__}: {exc}"
-        ) from exc
+        bundled_models = _resolve_frozen_model_paths() if is_frozen() else None
+        if bundled_models is not None:
+            shim = types.ModuleType("face_recognition_models")
+            for attr_name, model_path in bundled_models.items():
+                setattr(shim, attr_name, _make_static_locator(str(model_path)))
+            sys.modules["face_recognition_models"] = shim
+            models_mod = shim
+        else:
+            raise FaceEngineImportError(
+                "Failed to import `face_recognition_models` (required by `face_recognition`). "
+                "Ensure `face-recognition-models` and `setuptools<81` (for `pkg_resources`) "
+                f"are installed. Original error: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    _ensure_frozen_face_models(models_mod)
 
     try:
         importlib.import_module("dlib")
@@ -354,11 +422,13 @@ class FaceRecognizer:
         ``owner_grace`` when the owner was genuinely recognized at full resolution
         (never on a phantom no-face frame).
 
-        When ``enhance_fallback=True`` and either ``require_no_owner and not any_owner``
-        or ``not any_unknown``, runs a full-resolution CLAHE rescue detection pass and
-        classifies newly discovered non-overlapping boxes using encodings strictly from
-        the original unenhanced RGB frame so backlit owners are never falsely locked out
-        and backlit intruders / shoulder-surfers are not dropped.
+        When ``enhance_fallback=True`` and
+        ``(not any_owner) if require_no_owner else (not any_unknown)``, runs a
+        full-resolution CLAHE rescue detection pass and classifies newly discovered
+        non-overlapping boxes using encodings strictly from the original unenhanced
+        RGB frame so backlit owners are never falsely locked out and backlit
+        intruders / shoulder-surfers are not dropped (while confirmed owner-only
+        frames in ``intruder_guard`` skip redundant CLAHE inference).
         """
         backend = self.ensure_ready()
         rgb = _bgr_to_rgb(frame_bgr)
@@ -378,7 +448,7 @@ class FaceRecognizer:
                 else:
                     any_unknown = True
 
-        if enhance_fallback and ((require_no_owner and not any_owner) or (not any_unknown)):
+        if enhance_fallback and ((not any_owner) if require_no_owner else (not any_unknown)):
             enhanced_rgb = enhance_low_contrast_rgb(rgb)
             extra_candidates = self.detect_locations_rgb(enhanced_rgb, upsample=1)
             new_locations = _merge_non_overlapping_boxes(

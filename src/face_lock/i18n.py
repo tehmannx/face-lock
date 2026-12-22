@@ -8,7 +8,10 @@ import json
 import locale
 import os
 import re
+from pathlib import Path
 from typing import Any
+
+from face_lock.runtime import resolve_bundled_resource
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("en", "es", "de", "fr", "pt", "it")
 
@@ -67,11 +70,20 @@ def resolve_language(configured: str | None) -> str:
 
 
 def _read_locale_file(lang: str) -> dict[str, str]:
-    raw_bytes = (
-        importlib.resources.files("face_lock")
-        .joinpath("locales", f"{lang}.json")
-        .read_bytes()
-    )
+    filename = f"{lang}.json"
+    bundled = resolve_bundled_resource("face_lock", "locales", filename)
+    if bundled is not None and bundled.is_file():
+        raw_bytes = bundled.read_bytes()
+    else:
+        try:
+            raw_bytes = (
+                importlib.resources.files("face_lock")
+                .joinpath("locales", filename)
+                .read_bytes()
+            )
+        except (FileNotFoundError, ModuleNotFoundError, NotADirectoryError, OSError):
+            fallback_path = Path(__file__).resolve().parent / "locales" / filename
+            raw_bytes = fallback_path.read_bytes()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(parsed, dict):
         return {}

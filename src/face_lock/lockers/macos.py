@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from face_lock.lockers import LockResult
+from face_lock.runtime import is_frozen
 
 # Preserved verbatim from original faceguard.py (do not reorder):
 # 1. CGSession -suspend: most direct lock, no UI side-effects
@@ -36,6 +37,20 @@ _MACOS_CAMERA_PROBE = (
     "c.release(); "
     "sys.exit(0 if ret else 1)"
 )
+
+
+def build_macos_camera_probe_command(camera_index: int) -> list[str]:
+    """Build the isolated subprocess command for macOS camera unlock probing.
+
+    When running inside a PyInstaller frozen binary, ``sys.executable`` is the
+    bundled FaceLock executable rather than a Python interpreter, so ``-c`` would
+    fail. Route frozen probes through the lightweight ``--internal-camera-probe``
+    CLI flag instead while preserving source-mode ``-c`` behavior.
+    """
+    idx_arg = str(int(camera_index))
+    if is_frozen():
+        return [sys.executable, "--internal-camera-probe", idx_arg]
+    return [sys.executable, "-c", _MACOS_CAMERA_PROBE, idx_arg]
 
 
 class MacOSScreenLocker:
@@ -96,7 +111,7 @@ class MacOSScreenLocker:
         probe_timeout = min(self._timeout, 4.0)
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", _MACOS_CAMERA_PROBE, str(idx)],
+                build_macos_camera_probe_command(idx),
                 capture_output=True,
                 timeout=probe_timeout,
                 check=False,

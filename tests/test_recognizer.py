@@ -456,3 +456,64 @@ def test_confirm_full_res_clahe_catches_backlit_intruder_only_and_backlit_should
         frame_bgr, known, 0.55, require_no_owner=True
     ) == (False, True)
     assert surf_encode_stds and all(std <= 8.0 for std in surf_encode_stds)
+
+
+def test_confirm_full_res_skips_redundant_clahe_on_owner_only_intruder_guard_frame() -> None:
+    """PR #5 P2: confirmed owner-only frame in intruder_guard skips redundant full-res CLAHE."""
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    frame_bgr = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+
+    owner_loc_calls = 0
+
+    class _OwnerOnlyBackend:
+        def face_locations(self, rgb, model="hog"):
+            nonlocal owner_loc_calls
+            owner_loc_calls += 1
+            return [(10, 40, 40, 10)]
+
+        def face_encodings(self, rgb, locations):
+            return [owner_vec for _ in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec_owner = FaceRecognizer(backend=_OwnerOnlyBackend(), detect_scale=0.5)
+    # intruder_guard (require_no_owner=True): owner already confirmed -> skip CLAHE (1 call only).
+    assert rec_owner.confirm_full_res(frame_bgr, known, 0.55, require_no_owner=True) == (
+        False,
+        True,
+    )
+    assert owner_loc_calls == 1
+
+    # shoulder_surf (require_no_owner=False): no unknown yet -> still runs CLAHE pass (2 calls).
+    owner_loc_calls = 0
+    assert rec_owner.confirm_full_res(frame_bgr, known, 0.55, require_no_owner=False) == (
+        False,
+        True,
+    )
+    assert owner_loc_calls == 2
+
+    # shoulder_surf (require_no_owner=False): unknown already confirmed -> skip CLAHE (1 call).
+    unknown_loc_calls = 0
+
+    class _UnknownAlreadyFoundBackend:
+        def face_locations(self, rgb, model="hog"):
+            nonlocal unknown_loc_calls
+            unknown_loc_calls += 1
+            return [(10, 40, 40, 10)]
+
+        def face_encodings(self, rgb, locations):
+            return [intruder_vec for _ in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec_unknown = FaceRecognizer(backend=_UnknownAlreadyFoundBackend(), detect_scale=0.5)
+    assert rec_unknown.confirm_full_res(frame_bgr, known, 0.55, require_no_owner=False) == (
+        True,
+        False,
+    )
+    assert unknown_loc_calls == 1

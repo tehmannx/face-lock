@@ -357,3 +357,26 @@ class TestMacOSScreenLocker:
         locker = MacOSScreenLocker(timeout=10.0)
         assert locker.is_screen_locked(camera_index=2) is True
         assert locker.is_screen_locked(camera_index=2) is False
+
+    def test_macos_is_screen_locked_uses_internal_probe_flag_when_frozen(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from face_lock.lockers.macos import build_macos_camera_probe_command
+
+        monkeypatch.setattr("sys.frozen", True, raising=False)
+        cmd = build_macos_camera_probe_command(3)
+        assert cmd[1:] == ["--internal-camera-probe", "3"]
+        assert "-c" not in cmd
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(proc_cmd, **kwargs):
+            assert kwargs["shell"] is False
+            assert kwargs["timeout"] <= 4.0
+            seen_cmds.append(proc_cmd)
+            return subprocess.CompletedProcess(proc_cmd, 0, b"", b"")
+
+        monkeypatch.setattr("face_lock.lockers.macos.subprocess.run", fake_run)
+        locker = MacOSScreenLocker(timeout=5.0)
+        assert locker.is_screen_locked(camera_index=3) is False
+        assert seen_cmds == [cmd]

@@ -21,6 +21,7 @@ __pycache__/
 venv/
 build/
 dist/
+*.spec
 *.egg-info/
 
 # Agent / dev scratchpads & local state

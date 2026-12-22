@@ -23,10 +23,12 @@ import urllib.parse
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from face_lock.config import ConfigError
 from face_lock.i18n import LANGUAGE_LABELS, load_translations, normalize_language
+from face_lock.runtime import resolve_bundled_resource
 from face_lock.web.controller import ControllerError, FaceLockController
 
 logger = logging.getLogger(__name__)
@@ -44,8 +46,17 @@ CSP_HEADER = (
 
 
 def _load_static_asset(filename: str) -> bytes:
-    """Load packaged static assets via ``importlib.resources`` (wheel & bundle safe)."""
-    return importlib.resources.files("face_lock.web").joinpath("static", filename).read_bytes()
+    """Load packaged static assets via ``_MEIPASS`` (when frozen) or ``importlib.resources``."""
+    if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
+        raise ValueError(f"Invalid static asset filename: {filename!r}")
+    bundled = resolve_bundled_resource("face_lock", "web", "static", filename)
+    if bundled is not None and bundled.is_file():
+        return bundled.read_bytes()
+    try:
+        return importlib.resources.files("face_lock.web").joinpath("static", filename).read_bytes()
+    except (FileNotFoundError, ModuleNotFoundError, NotADirectoryError, OSError):
+        fallback_path = Path(__file__).resolve().parent / "static" / filename
+        return fallback_path.read_bytes()
 
 
 class FaceLockHTTPServer(ThreadingHTTPServer):

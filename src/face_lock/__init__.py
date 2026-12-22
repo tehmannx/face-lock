@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from face_lock._version import __version__
 from face_lock.config import AppConfig, ConfigError, load_config, save_config
 from face_lock.enrollment import (
     EnrollmentFrameResult,
@@ -43,8 +44,6 @@ from face_lock.storage import (
     load_encodings,
     save_encodings,
 )
-
-__version__ = "0.2.0"
 
 __all__ = [
     "DETECT_SCALE",

@@ -24,6 +24,7 @@ from face_lock.lockers import UnsupportedPlatformError, get_screen_locker
 from face_lock.monitor import PREVIEW_WIDTH, MonitorEngine, MonitorEvent
 from face_lock.notifier import TelegramNotifier
 from face_lock.recognizer import FaceEngineImportError, FaceRecognizer
+from face_lock.runtime import get_version, run_internal_camera_probe, run_internal_self_test
 from face_lock.snapshots import SnapshotStore
 from face_lock.state_machine import GuardMode
 from face_lock.storage import (
@@ -40,6 +41,28 @@ def build_parser() -> argparse.ArgumentParser:
         prog="face-lock",
         description="FaceLock — local, privacy-first webcam screen locker.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_version()}",
+    )
+    parser.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Run CLI monitoring mode (default for face-lock; overrides UI default in bundled app)",
+    )
+    parser.add_argument(
+        "--internal-camera-probe",
+        type=int,
+        default=None,
+        metavar="INDEX",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--internal-self-test",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--mode",
@@ -235,9 +258,27 @@ def format_startup_banner(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning a process exit status code."""
-    load_dotenv()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.internal_camera_probe is not None:
+        if args.internal_camera_probe < 0:
+            print(
+                f"ERROR: --internal-camera-probe index must be >= 0, "
+                f"got {args.internal_camera_probe}",
+                file=sys.stderr,
+            )
+            return 2
+        return run_internal_camera_probe(args.internal_camera_probe)
+
+    if args.internal_self_test:
+        return run_internal_self_test()
+
+    if args.ui and args.monitor:
+        print("ERROR: --ui and --monitor cannot be combined.", file=sys.stderr)
+        return 2
+
+    load_dotenv()
 
     if args.ui:
         from face_lock.app import run_ui_app
