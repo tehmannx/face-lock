@@ -67,6 +67,7 @@
   let inOnboardingStep2 = false;
   let onboardingCameraStarted = false;
   let reenrollModalOpen = false;
+  let scanSessionId = 0;
   let scanRunning = false;
   let scanAbort = false;
   let scanCompleted = false;
@@ -399,7 +400,9 @@
         (data.error_code && localizedTelegramError(data.error_code, data.error)) ||
         data.error ||
         "Request failed (" + resp.status + ")";
-      throw new Error(errMsg);
+      const err = new Error(errMsg);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -595,10 +598,10 @@
 
     if (source === "onboarding") {
       onboardingCameraFailed = false;
-      if (scanRunning) {
-        scanAbort = true;
-        scanRunning = false;
-      }
+      scanSessionId += 1;
+      scanAbort = true;
+      scanRunning = false;
+      captureInFlight = false;
       const ui = getScanUI("onboarding");
       resetPoseGauge(ui);
       setPoseHeadline(ui, "idle");
@@ -1493,10 +1496,12 @@
   }
 
   async function runGuidedScan(mode) {
-    if (scanRunning || captureInFlight) {
+    if (scanRunning) {
       return;
     }
     const ui = getScanUI(mode);
+    scanSessionId += 1;
+    const mySession = scanSessionId;
     scanRunning = true;
     scanAbort = false;
     scanCompleted = false;
@@ -1509,6 +1514,9 @@
           onboardingCameraFailed = false;
         }
         const started = await apiRequest("POST", "/api/enrollment/start", {});
+        if (scanAbort || mySession !== scanSessionId) {
+          return;
+        }
         if (mode === "onboarding") {
           onboardingCameraStarted = true;
           onboardingCameraFailed = false;
@@ -1526,22 +1534,45 @@
       ui.badgeEl.textContent = t("enroll.badge_hold_steady");
       ui.badgeEl.className = "face-badge badge-neutral";
 
-      while (!scanAbort && activePose) {
+      while (!scanAbort && mySession === scanSessionId && activePose) {
         let res;
         captureInFlight = true;
         try {
           res = await apiRequest("POST", "/api/enrollment/capture", { angle: activePose });
         } catch (err) {
-          if (!scanAbort) {
-            showToast(err.message, true);
+          if (scanAbort || mySession !== scanSessionId) {
+            return;
           }
+          const httpStatus = err && typeof err.status === "number" ? err.status : 0;
+          if (httpStatus === 403 || httpStatus === 409 || httpStatus === 503) {
+            if (httpStatus === 409 && currentStatus) {
+              currentStatus.enrolling = false;
+            }
+            if (mode === "onboarding" && httpStatus === 503) {
+              onboardingCameraStarted = false;
+              onboardingCameraFailed = true;
+              renderCameraSelectors();
+            }
+            ui.badgeEl.textContent = err.message;
+            ui.badgeEl.className = "face-badge badge-err";
+            showToast(t("enroll.scan_error", { error: err.message }), true);
+            ui.startBtn.disabled = false;
+            ui.startBtn.textContent = t("onboarding.retry_scan");
+            return;
+          }
+          showToast(err.message, true);
           await sleepMs(SCAN_POLL_MS);
+          if (scanAbort || mySession !== scanSessionId) {
+            return;
+          }
           continue;
         } finally {
-          captureInFlight = false;
+          if (mySession === scanSessionId) {
+            captureInFlight = false;
+          }
         }
 
-        if (scanAbort) {
+        if (scanAbort || mySession !== scanSessionId) {
           return;
         }
 
@@ -1585,9 +1616,12 @@
         }
 
         await sleepMs(SCAN_POLL_MS);
+        if (scanAbort || mySession !== scanSessionId) {
+          return;
+        }
       }
 
-      if (scanAbort) {
+      if (scanAbort || mySession !== scanSessionId) {
         return;
       }
 
@@ -1595,6 +1629,9 @@
       ui.badgeEl.className = "face-badge badge-neutral";
 
       await apiRequest("POST", "/api/enrollment/complete", {});
+      if (scanAbort || mySession !== scanSessionId) {
+        return;
+      }
       scanCompleted = true;
 
       if (mode === "onboarding") {
@@ -1623,7 +1660,7 @@
         }, 900);
       }
     } catch (err) {
-      if (!scanAbort) {
+      if (!scanAbort && mySession === scanSessionId) {
         if (mode === "onboarding" && (!currentStatus || !currentStatus.enrolling)) {
           onboardingCameraStarted = false;
           onboardingCameraFailed = true;
@@ -1636,8 +1673,10 @@
         ui.startBtn.textContent = t("onboarding.retry_scan");
       }
     } finally {
-      scanRunning = false;
-      captureInFlight = false;
+      if (mySession === scanSessionId) {
+        scanRunning = false;
+        captureInFlight = false;
+      }
     }
   }
 
@@ -1646,8 +1685,11 @@
       clearTimeout(modalAutoCloseTimer);
       modalAutoCloseTimer = null;
     }
+    scanSessionId += 1;
+    const openSession = scanSessionId;
     scanAbort = false;
     scanRunning = false;
+    captureInFlight = false;
     scanCompleted = false;
     const ui = getScanUI("modal");
     resetPoseGauge(ui);
@@ -1667,8 +1709,14 @@
 
     try {
       await apiRequest("POST", "/api/enrollment/start", {});
+      if (openSession !== scanSessionId || !reenrollModalOpen) {
+        return;
+      }
       await pollStatus();
     } catch (err) {
+      if (openSession !== scanSessionId) {
+        return;
+      }
       reenrollModalOpen = false;
       reenrollModal.classList.add("hidden");
       showToast(t("enroll.camera_open_error", { error: err.message }), true);
@@ -1680,8 +1728,10 @@
       clearTimeout(modalAutoCloseTimer);
       modalAutoCloseTimer = null;
     }
+    scanSessionId += 1;
     scanAbort = true;
     scanRunning = false;
+    captureInFlight = false;
     reenrollModalOpen = false;
     reenrollModal.classList.add("hidden");
     if (sendCancel && !scanCompleted) {
@@ -2293,6 +2343,10 @@
     if (!window.confirm(t("profile.reset_confirm"))) {
       return;
     }
+    scanSessionId += 1;
+    scanAbort = true;
+    scanRunning = false;
+    captureInFlight = false;
     stopTelegramDetect(true);
     try {
       await apiRequest("DELETE", "/api/enrollment");

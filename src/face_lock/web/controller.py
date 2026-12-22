@@ -75,7 +75,7 @@ ENROLLMENT_CENTER_PREVIEW_TOLERANCE: float = 0.16
 ENROLLMENT_CENTER_CAPTURE_TOLERANCE: float = 0.18
 ENROLLMENT_TURN_THRESHOLD: float = 0.10
 ENROLLMENT_PREVIEW_MAX_WIDTH: int = 640
-SNAPSHOT_FILENAME_RE = re.compile(r"^intruder_\d{8}_\d{6}_\d{6}(?:_\d{3})?\.jpg$")
+SNAPSHOT_FILENAME_RE = re.compile(r"\Aintruder_\d{8}_\d{6}_\d{6}(?:_\d{3})?\.jpg\Z")
 MAX_BULK_DELETE_SNAPSHOTS = 200
 EVENT_HISTORY_LIMIT = 25
 
@@ -292,18 +292,46 @@ class FaceLockController:
         self._reload_encodings_locked()
         self._record_event("ready", "FaceLock dashboard initialized.")
 
+        # Dedicated asynchronous notifier thread so MonitorEngine events never
+        # synchronously re-enter FaceLockTray.refresh() -> controller.get_status()
+        # while _op_lock is held (eliminates AB-BA and stop()-join deadlocks).
+        self._notify_event = threading.Event()
+        self._notify_stop = threading.Event()
+        self._notify_thread: threading.Thread | None = None
+        if self._on_status_change is not None:
+            self._notify_thread = threading.Thread(
+                target=self._status_notify_loop,
+                name="face-lock-status-notifier",
+                daemon=True,
+            )
+            self._notify_thread.start()
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _status_notify_loop(self) -> None:
+        while True:
+            self._notify_event.wait()
+            if self._notify_stop.is_set():
+                return
+            # Clear before calling listener so events arriving during refresh
+            # coalesce into one follow-up pass without being lost.
+            self._notify_event.clear()
+            cb = self._on_status_change
+            if cb is None:
+                continue
+            try:
+                cb()
+            except Exception:
+                logger.exception("Status change callback failed.")
+            if self._notify_stop.is_set():
+                return
+
     def _notify_status_change(self) -> None:
-        cb = self._on_status_change
-        if cb is None:
+        if self._on_status_change is None or self._notify_stop.is_set():
             return
-        try:
-            cb()
-        except Exception:
-            logger.exception("Status change callback failed.")
+        self._notify_event.set()
 
     def _record_event(self, kind: str, message: str, **details: Any) -> None:
         entry = {
@@ -667,6 +695,10 @@ class FaceLockController:
             live_relative_yaw: float | None = None
             live_pose: str | None = None
             scale = 1.0
+            if not self._capture_lock.acquire(blocking=False):
+                # Active enrollment capture already holds _capture_lock: skip
+                # redundant dlib detection for this tick and return immediately.
+                return _encode_jpeg(mirrored, quality=80)
             try:
                 small, scale = _downscale_for_preview(
                     mirrored, max_width=ENROLLMENT_PREVIEW_MAX_WIDTH
@@ -682,6 +714,8 @@ class FaceLockController:
                         live_yaw = estimate_head_yaw(landmarks_list[0], mirrored=True)
             except Exception:
                 pass
+            finally:
+                self._capture_lock.release()
 
             if detected_count is not None:
                 with self._op_lock:
@@ -1371,7 +1405,7 @@ class FaceLockController:
             return False
         if "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename:
             return False
-        return bool(SNAPSHOT_FILENAME_RE.match(filename))
+        return bool(SNAPSHOT_FILENAME_RE.fullmatch(filename))
 
     def _resolve_snapshot_path(self, filename: str) -> Path | None:
         """Strictly validate ``filename`` and resolve it inside ``snapshots_dir``."""
@@ -1525,12 +1559,22 @@ class FaceLockController:
 
     def shutdown(self) -> None:
         """Release all camera resources and stop background monitoring cleanly."""
+        self._notify_stop.set()
+        self._notify_event.set()
         with self._op_lock:
             self._enrollment_gen += 1
             self._close_enrollment_grabber_locked()
             self._enrolling = False
             self._reset_enrollment_state_locked()
             self._stop_monitor_locked(force_clear=True)
+        notify_thread = self._notify_thread
+        if (
+            notify_thread is not None
+            and notify_thread.is_alive()
+            and notify_thread is not threading.current_thread()
+        ):
+            notify_thread.join(timeout=2.0)
+        self._notify_thread = None
 
 
 __all__ = [

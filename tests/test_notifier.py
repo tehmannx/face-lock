@@ -481,3 +481,26 @@ def test_telegram_messages_and_errors_localize_cleanly(tmp_path: Path) -> None:
     assert "rechtzeitig geantwortet" in res["message"]
     assert "URLError" not in res["message"]
     assert "urlopen" not in res["message"]
+
+
+def test_telegram_regexes_reject_trailing_newline() -> None:
+    """P3: \\Z anchors reject trailing newline characters on token and bot username regexes."""
+    from face_lock.notifier import TELEGRAM_BOT_USERNAME_RE, TELEGRAM_TOKEN_RE
+
+    assert TELEGRAM_TOKEN_RE.match(SECRET_TOKEN) is not None
+    assert TELEGRAM_TOKEN_RE.match(f"{SECRET_TOKEN}\n") is None
+    assert TELEGRAM_TOKEN_RE.fullmatch(f"{SECRET_TOKEN}\n") is None
+
+    assert TELEGRAM_BOT_USERNAME_RE.match("FaceLock_Bot") is not None
+    assert TELEGRAM_BOT_USERNAME_RE.match("FaceLock_Bot\n") is None
+    assert TELEGRAM_BOT_USERNAME_RE.fullmatch("FaceLock_Bot\n") is None
+
+    # getMe returning a bot username with trailing newline must be rejected to "".
+    responses = [
+        _FakeResponse(200, b'{"ok": true, "result": {"username": "FaceLock_Bot\\n"}}'),
+        _FakeResponse(200, b'{"ok": true, "result": []}'),
+    ]
+    it = iter(responses)
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=lambda req, timeout=10.0: next(it))
+    assert res["status"] == "waiting_for_message"
+    assert res["bot_username"] == ""

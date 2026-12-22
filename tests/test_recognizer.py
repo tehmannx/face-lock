@@ -316,3 +316,83 @@ def test_confirm_full_res_clahe_rescue_aborts_intruder_lock_but_not_shoulder_sur
         frame_bgr, known, 0.55, require_no_owner=False
     )
     assert still_unknown_surf is True
+
+
+def test_dlib_calls_are_serialized_across_concurrent_threads() -> None:
+    """P1: module-level _DLIB_LOCK serializes all dlib backend calls across threads & instances."""
+    import threading
+    import time
+
+    probe_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    total_calls = 0
+    owner_vec = np.zeros(128, dtype=np.float64)
+
+    class _OverlapDetectorBackend:
+        def _enter(self) -> None:
+            nonlocal in_flight, max_in_flight, total_calls
+            with probe_lock:
+                in_flight += 1
+                total_calls += 1
+                max_in_flight = max(max_in_flight, in_flight)
+
+        def _exit(self) -> None:
+            nonlocal in_flight
+            with probe_lock:
+                in_flight -= 1
+
+        def face_locations(self, rgb, model="hog"):
+            self._enter()
+            try:
+                time.sleep(0.015)
+                return [(10, 40, 40, 10)]
+            finally:
+                self._exit()
+
+        def face_landmarks(self, rgb, face_locations=None, model="large"):
+            self._enter()
+            try:
+                time.sleep(0.015)
+                return [{"nose_tip": [(25, 25)], "chin": [(10, 30), (40, 30)]}]
+            finally:
+                self._exit()
+
+        def face_encodings(self, rgb, locations):
+            self._enter()
+            try:
+                time.sleep(0.015)
+                return [owner_vec.copy() for _ in locations]
+            finally:
+                self._exit()
+
+    backend = _OverlapDetectorBackend()
+    rec_a = FaceRecognizer(backend=backend, detect_scale=1.0)
+    rec_b = FaceRecognizer(backend=backend, detect_scale=1.0)
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    barrier = threading.Barrier(6)
+    errors: list[Exception] = []
+
+    def worker(kind: int) -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            for _ in range(3):
+                if kind % 3 == 0:
+                    rec_a.detect_locations_rgb(rgb)
+                elif kind % 3 == 1:
+                    rec_b.detect_landmarks_rgb(rgb, face_locations=[(10, 40, 40, 10)])
+                else:
+                    rec_a.encode_faces_rgb(rgb, [(10, 40, 40, 10)])
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert errors == []
+    assert total_calls == 18
+    assert max_in_flight == 1

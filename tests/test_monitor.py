@@ -949,3 +949,99 @@ def test_monitor_clahe_full_res_rescue_aborts_intruder_guard_while_shoulder_surf
 
     assert len(saved_frames) == 1
     np.testing.assert_array_equal(saved_frames[0], backlit_frame)
+
+
+def test_on_event_callback_never_holds_engine_lock(tmp_path: Path) -> None:
+    """P1: MonitorEngine must never hold self._lock while invoking on_event callbacks."""
+    cameras_created: list[_FakeCamera] = []
+    seen_kinds: list[str] = []
+    lock_held_events: list[str] = []
+    saw_camera_error = threading.Event()
+    saw_recovery = threading.Event()
+    engine_ref: list[MonitorEngine] = []
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        # First camera fails reads (triggers CAMERA_ERROR), second succeeds (triggers recovery).
+        cam = _FakeCamera(opened=True, read_ok=len(cameras_created) >= 1)
+        cameras_created.append(cam)
+        return cam
+
+    def on_event(ev: MonitorEvent) -> None:
+        seen_kinds.append(ev.kind)
+        eng = engine_ref[0]
+        acquired_on_other_thread: list[bool] = []
+
+        def probe() -> None:
+            got = eng._lock.acquire(blocking=False)
+            acquired_on_other_thread.append(got)
+            if got:
+                eng._lock.release()
+            # Calling get_status() from another thread must also never deadlock.
+            _ = eng.get_status()
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        t.join(timeout=1.5)
+        if not acquired_on_other_thread or not acquired_on_other_thread[0]:
+            lock_held_events.append(ev.kind)
+
+        if ev.kind == "camera_error":
+            saw_camera_error.set()
+        if (
+            ev.kind == "state_changed"
+            and ev.details.get("old_state") == "camera_error"
+            and ev.details.get("new_state") == "armed"
+        ):
+            saw_recovery.set()
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    owner_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=True, min_distance=0.2),),
+        owner_present=True,
+        unknown_present=False,
+        face_count=1,
+    )
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(interval=0.01, camera_error_threshold=2),
+        recognizer=_FakeRecognizer(owner_analysis, full_res_confirm=(False, True)),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        camera_factory=camera_factory,
+        on_event=on_event,
+        annotate_preview=False,
+        camera_retry_backoff=0.05,
+    )
+    engine_ref.append(engine)
+
+    engine.start(armed=True)
+    try:
+        assert saw_camera_error.wait(timeout=3.0)
+        assert saw_recovery.wait(timeout=3.0)
+        engine.set_mode(GuardMode.SHOULDER_SURF)
+        engine.disarm()
+        engine.arm()
+    finally:
+        engine.stop(timeout=3.0)
+
+    assert lock_held_events == [], f"self._lock was held during on_event for: {lock_held_events}"
+    for required_kind in (
+        "state_changed",
+        "started",
+        "camera_error",
+        "mode_changed",
+        "disarmed",
+        "armed",
+        "stopped",
+    ):
+        assert required_kind in seen_kinds

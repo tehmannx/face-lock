@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import importlib
 import math
+import threading
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+# Serialize all dlib / face_recognition model calls across threads because dlib's
+# global HOG detector, 68-point/5-point shape predictors, and ResNet face encoder
+# are not thread-safe when invoked concurrently from preview, enrollment, and monitor threads.
+_DLIB_LOCK = threading.RLock()
 
 # Resize factor before HOG face detection — 4x faster than full res.
 # Do not lower: at 0.33 a partially occluded face (e.g. hand over mouth) yields
@@ -179,9 +185,10 @@ class FaceRecognizer:
 
     def ensure_ready(self) -> Any:
         """Load and cache the ``face_recognition`` backend module."""
-        if self._backend is None:
-            self._backend = load_face_recognition_module()
-        return self._backend
+        with _DLIB_LOCK:
+            if self._backend is None:
+                self._backend = load_face_recognition_module()
+            return self._backend
 
     def detect_locations_rgb(
         self,
@@ -190,18 +197,19 @@ class FaceRecognizer:
         upsample: int = 1,
     ) -> list[FaceBox]:
         """Detect face bounding boxes ``(top, right, bottom, left)`` on an RGB frame."""
-        backend = self.ensure_ready()
-        if upsample == 1:
-            raw = backend.face_locations(rgb_frame, model=self._model)
-        else:
-            try:
-                raw = backend.face_locations(
-                    rgb_frame,
-                    number_of_times_to_upsample=upsample,
-                    model=self._model,
-                )
-            except TypeError:
+        with _DLIB_LOCK:
+            backend = self.ensure_ready()
+            if upsample == 1:
                 raw = backend.face_locations(rgb_frame, model=self._model)
+            else:
+                try:
+                    raw = backend.face_locations(
+                        rgb_frame,
+                        number_of_times_to_upsample=upsample,
+                        model=self._model,
+                    )
+                except TypeError:
+                    raw = backend.face_locations(rgb_frame, model=self._model)
         return [(int(t), int(r), int(b), int(left)) for t, r, b, left in raw]
 
     def detect_landmarks_rgb(
@@ -214,25 +222,26 @@ class FaceRecognizer:
         if face_locations is not None and len(face_locations) == 0:
             return []
 
-        backend = self.ensure_ready()
         locs_arg = list(face_locations) if face_locations is not None else None
 
         raw: Any = None
         primary_failed = False
-        try:
-            raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model=model)
-        except Exception:
-            if model == "small":
-                raise
-            primary_failed = True
-
-        if model != "small" and (primary_failed or (locs_arg and not raw)):
+        with _DLIB_LOCK:
+            backend = self.ensure_ready()
             try:
-                raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model="small")
+                raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model=model)
             except Exception:
-                if primary_failed:
+                if model == "small":
                     raise
-                return []
+                primary_failed = True
+
+            if model != "small" and (primary_failed or (locs_arg and not raw)):
+                try:
+                    raw = backend.face_landmarks(rgb_frame, face_locations=locs_arg, model="small")
+                except Exception:
+                    if primary_failed:
+                        raise
+                    return []
 
         if not raw:
             return []
@@ -255,11 +264,10 @@ class FaceRecognizer:
         locations: Sequence[FaceBox],
     ) -> list[np.ndarray]:
         """Compute 128-d embeddings for detected face bounding boxes on an RGB frame."""
-        backend = self.ensure_ready()
-        return [
-            np.asarray(enc, dtype=np.float64)
-            for enc in backend.face_encodings(rgb_frame, locations)
-        ]
+        with _DLIB_LOCK:
+            backend = self.ensure_ready()
+            raw_encodings = backend.face_encodings(rgb_frame, locations)
+        return [np.asarray(enc, dtype=np.float64) for enc in raw_encodings]
 
     def analyze_frame(
         self,

@@ -6,7 +6,7 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -315,6 +315,8 @@ class MonitorEngine:
         self._camera_retry_backoff = max(0.01, camera_retry_backoff)
 
         self._lock = threading.RLock()
+        self._lock_depth = 0
+        self._pending_events: list[MonitorEvent] = []
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._running = False
@@ -332,9 +334,50 @@ class MonitorEngine:
             on_camera_error=self._handle_camera_error_callback,
         )
 
-    def _emit(self, kind: str, message: str, **details: Any) -> None:
+    @contextlib.contextmanager
+    def _locked_state(self) -> Iterator[None]:
+        """Acquire ``self._lock`` and flush any state-machine events strictly AFTER release."""
+        pending: list[MonitorEvent] = []
+        with self._lock:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+                if self._lock_depth == 0 and self._pending_events:
+                    pending = self._pending_events
+                    self._pending_events = []
+        if pending:
+            self._dispatch_events(pending)
+
+    def _dispatch_event(self, event: MonitorEvent) -> None:
         cb = self._on_event
         if cb is None:
+            return
+        try:
+            cb(event)
+        except Exception:
+            logger.exception("Monitor event callback failed for event %s", event.kind)
+
+    def _dispatch_events(self, events: list[MonitorEvent]) -> None:
+        for event in events:
+            self._dispatch_event(event)
+
+    def _queue_event_locked(self, kind: str, message: str, **details: Any) -> None:
+        """Buffer an event while holding ``self._lock``; dispatched only after lock release."""
+        if self._on_event is None:
+            return
+        self._pending_events.append(
+            MonitorEvent(
+                kind=kind,
+                message=message,
+                timestamp=self._clock(),
+                details=details,
+            )
+        )
+
+    def _emit(self, kind: str, message: str, **details: Any) -> None:
+        if self._on_event is None:
             return
         event = MonitorEvent(
             kind=kind,
@@ -342,15 +385,12 @@ class MonitorEngine:
             timestamp=self._clock(),
             details=details,
         )
-        try:
-            cb(event)
-        except Exception:
-            logger.exception("Monitor event callback failed for event %s", kind)
+        self._dispatch_event(event)
 
     def _handle_state_change(
         self, old_state: EngineState, new_state: EngineState, reason: str
     ) -> None:
-        self._emit(
+        self._queue_event_locked(
             "state_changed",
             f"State changed: {old_state.value} -> {new_state.value} ({reason})",
             old_state=old_state.value,
@@ -360,7 +400,7 @@ class MonitorEngine:
 
     def _handle_camera_error_callback(self, error_count: int, error: str) -> None:
         self._last_error = error
-        self._emit(
+        self._queue_event_locked(
             "camera_error",
             f"Camera failure threshold reached ({error_count}): {error}",
             error_count=error_count,
@@ -369,7 +409,7 @@ class MonitorEngine:
 
     def start(self, *, armed: bool = True) -> None:
         """Start the monitoring background thread with a fresh per-run ``stop_event``."""
-        with self._lock:
+        with self._locked_state():
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError(
                     "Previous MonitorEngine worker thread is still alive; "
@@ -433,13 +473,13 @@ class MonitorEngine:
 
     def arm(self) -> None:
         """Arm the guard state machine."""
-        with self._lock:
+        with self._locked_state():
             self._sm.arm(self._clock())
         self._emit("armed", "Guard armed.")
 
     def disarm(self) -> None:
         """Disarm the guard state machine (pauses locking while keeping engine alive)."""
-        with self._lock:
+        with self._locked_state():
             self._sm.disarm(self._clock())
         self._emit("disarmed", "Guard disarmed.")
 
@@ -447,7 +487,7 @@ class MonitorEngine:
         """Change operating guard mode atomically and thread-safely."""
         if not isinstance(mode, GuardMode):
             raise ConfigError(f"mode must be a GuardMode, got {mode!r}")
-        with self._lock:
+        with self._locked_state():
             candidate = replace(self._config, mode=mode)
             self._sm.set_mode(candidate.mode, self._clock())
             self._config = candidate
@@ -465,7 +505,7 @@ class MonitorEngine:
         mode: GuardMode | None = None,
     ) -> None:
         """Atomically validate and apply runtime sensitivity/mode parameters."""
-        with self._lock:
+        with self._locked_state():
             updates: dict[str, Any] = {}
             if tolerance is not None:
                 updates["tolerance"] = tolerance
@@ -590,7 +630,7 @@ class MonitorEngine:
             cap = self._camera_factory(self._config.camera_index)
         except Exception as exc:
             err = f"Camera open raised {type(exc).__name__}: {exc}"
-            with self._lock:
+            with self._locked_state():
                 self._last_error = err
                 self._sm.record_camera_error(self._clock(), err)
             return None
@@ -600,7 +640,7 @@ class MonitorEngine:
                 with contextlib.suppress(Exception):
                     cap.release()
             err = f"Cannot open camera index {self._config.camera_index}."
-            with self._lock:
+            with self._locked_state():
                 self._last_error = err
                 self._sm.record_camera_error(self._clock(), err)
             return None
@@ -680,7 +720,7 @@ class MonitorEngine:
                     owner_recognized = (not still_unknown) and require_no_owner
             except Exception as exc:
                 err = f"Full-res confirmation error: {type(exc).__name__}: {exc}"
-                with self._lock:
+                with self._locked_state():
                     self._last_error = err
                     self._sm.cancel_pending_lock(self._clock(), owner_recognized=False)
                     self._sm.record_camera_error(self._clock(), err)
@@ -694,7 +734,7 @@ class MonitorEngine:
 
             aborted_by_owner = require_no_owner and owner_recognized
             if aborted_by_owner or not still_unknown:
-                with self._lock:
+                with self._locked_state():
                     self._sm.cancel_pending_lock(
                         self._clock(),
                         owner_recognized=owner_recognized,
@@ -717,7 +757,7 @@ class MonitorEngine:
 
         # Re-verify state right before locking/snapshotting so disarming or stopping
         # while confirm_full_res() was running never locks the screen or sends alerts.
-        with self._lock:
+        with self._locked_state():
             if stop_event.is_set() or self._sm.state != EngineState.ARMED:
                 self._sm.cancel_pending_lock(self._clock(), owner_recognized=False)
                 return False
@@ -797,7 +837,7 @@ class MonitorEngine:
 
                 ret, frame = grabber.read()
                 if not ret or frame is None:
-                    with self._lock:
+                    with self._locked_state():
                         err_transition = self._sm.record_camera_error(
                             self._clock(), "Camera frame read failed"
                         )
@@ -842,7 +882,7 @@ class MonitorEngine:
                     )
                 except Exception as exc:
                     err = f"Frame recognition error: {type(exc).__name__}: {exc}"
-                    with self._lock:
+                    with self._locked_state():
                         self._last_error = err
                         err_transition = self._sm.record_camera_error(self._clock(), err)
                     if err_transition.state == EngineState.CAMERA_ERROR:
@@ -863,7 +903,7 @@ class MonitorEngine:
                 )
 
                 now = self._clock()
-                with self._lock:
+                with self._locked_state():
                     transition = self._sm.evaluate(obs, now)
                     active_streak_limit = (
                         self._config.shoulder_surf_streak
@@ -919,7 +959,7 @@ class MonitorEngine:
                             else self._default_wait_for_unlock
                         )
                         unlocked = waiter(stop_event)
-                        with self._lock:
+                        with self._locked_state():
                             self._paused_for_lock = False
                             if unlocked and not stop_event.is_set():
                                 self._sm.reset_timers_after_unlock(self._clock())

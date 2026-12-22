@@ -171,6 +171,61 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_api_get_origin(self) -> bool:
+        """Reject cross-site / foreign-origin simple GET requests to ``/api/*``."""
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden: cross-site API request rejected."},
+            )
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in self.server.allowed_origins:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Forbidden: cross-origin API request rejected."},
+            )
+            return False
+
+        return True
+
+    def _reject_unexpected_body(self) -> bool:
+        """Reject unexpected request bodies on DELETE to prevent keep-alive desync."""
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
+        if transfer_encoding:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Request body is not allowed on DELETE."},
+            )
+            return False
+
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            return True
+        try:
+            content_length = int(raw_cl)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid Content-Length header."},
+            )
+            return False
+        if content_length < 0:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid Content-Length header."},
+            )
+            return False
+        if content_length > 0:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Request body is not allowed on DELETE."},
+            )
+            return False
+        return True
+
     def _get_session_cookie(self) -> str:
         raw_cookie = self.headers.get("Cookie") or ""
         if not raw_cookie:
@@ -310,6 +365,8 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
             return
 
         path = self._clean_path()
+        if (path.startswith("/api/") or path == "/api") and not self._check_api_get_origin():
+            return
         try:
             if path == "/":
                 html_bytes = _load_static_asset("index.html").replace(
@@ -580,6 +637,8 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         if not self._check_host():
             return
         if not self._check_mutating_origin_and_csrf():
+            return
+        if not self._reject_unexpected_body():
             return
 
         path = self._clean_path()

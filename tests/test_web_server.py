@@ -1854,7 +1854,13 @@ def test_camera_switch_open_failure_rolls_back_config_and_notifies_status(
         # Both in-memory config and on-disk config.json MUST remain at camera_index == 0!
         assert controller.get_public_config()["camera_index"] == 0
         assert load_config(config_path).camera_index == 0
-        # Status listener MUST have been notified with enrolling == False (tray unstuck).
+        # Status listener (async notifier thread) MUST be notified with enrolling == False.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(
+            snap["enrolling"] is False and snap["state"] == "disarmed"
+            for snap in status_notifications
+        ):
+            time.sleep(0.01)
         assert status_notifications
         assert status_notifications[-1]["enrolling"] is False
         assert status_notifications[-1]["state"] == "disarmed"
@@ -1865,6 +1871,8 @@ def test_camera_switch_open_failure_rolls_back_config_and_notifies_status(
             port, "POST", "/api/arm", headers=_auth_headers(env), body=b"{}"
         )
         assert st == 200
+        # Drain any pending arm notification before triggering the failed switch.
+        time.sleep(0.05)
         status_notifications.clear()
 
         st, hdrs, _ = _raw_request(
@@ -1878,6 +1886,11 @@ def test_camera_switch_open_failure_rolls_back_config_and_notifies_status(
         assert hdrs.get("connection", "").lower() == "close"
         assert controller.get_public_config()["camera_index"] == 0
         assert load_config(config_path).camera_index == 0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(
+            snap["armed"] is False for snap in status_notifications
+        ):
+            time.sleep(0.01)
         assert status_notifications
         assert status_notifications[-1]["armed"] is False
     finally:
@@ -1885,3 +1898,296 @@ def test_camera_switch_open_failure_rolls_back_config_and_notifies_status(
         server.server_close()
         thread.join(timeout=3.0)
         controller.shutdown()
+
+
+def test_no_abba_or_stop_deadlock_with_synchronous_tray_status_listener(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: monitor CAMERA_ERROR/state events + concurrent get_status/disarm/stop never deadlock."""
+    from face_lock.storage import save_encodings
+
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    enc_path = tmp_path / "encodings.npz"
+    save_encodings([np.zeros(128, dtype=np.float64)], path=enc_path)
+
+    class _FailingReadCamera:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            return False, None
+
+        def release(self) -> None:
+            self.released = True
+
+    listener_calls = 0
+    listener_lock = threading.Lock()
+    controller_ref: list[FaceLockController] = []
+
+    def tray_like_listener() -> None:
+        nonlocal listener_calls
+        with listener_lock:
+            listener_calls += 1
+            call_num = listener_calls
+        # First call raises to prove the notifier thread survives listener exceptions.
+        if call_num == 1:
+            raise RuntimeError("transient tray UI glitch")
+        if controller_ref:
+            _ = controller_ref[0].get_status()
+            time.sleep(0.005)
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=enc_path,
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FailingReadCamera(),
+        on_status_change=tray_like_listener,
+        annotate_preview=False,
+    )
+    controller_ref.append(controller)
+
+    errors: list[Exception] = []
+    stop_readers = threading.Event()
+
+    def status_poller() -> None:
+        while not stop_readers.is_set():
+            try:
+                _ = controller.get_status()
+            except Exception as exc:
+                errors.append(exc)
+            time.sleep(0.002)
+
+    poller = threading.Thread(target=status_poller, daemon=True)
+    poller.start()
+    started = time.monotonic()
+    try:
+        # Rapidly arm (triggers failing camera -> CAMERA_ERROR events) and disarm/re-arm.
+        for _ in range(3):
+            controller.arm()
+            time.sleep(0.08)
+            controller.disarm()
+    finally:
+        stop_readers.set()
+        poller.join(timeout=2.0)
+        controller.shutdown()
+
+    elapsed = time.monotonic() - started
+    assert errors == []
+    assert elapsed < 2.0, f"Expected fast deadlock-free completion, took {elapsed:.2f}s"
+    assert listener_calls >= 2
+    assert controller._notify_thread is None
+
+
+def test_enrollment_preview_skips_detection_immediately_when_capture_lock_held(
+    web_env: dict[str, Any],
+) -> None:
+    """P1: get_preview_jpeg() returns immediately without dlib detection if _capture_lock held."""
+    port = web_env["port"]
+    controller: FaceLockController = web_env["controller"]
+    recognizer: _FakeRecognizer = web_env["recognizer"]
+
+    st, _, _ = _raw_request(
+        port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+
+    detect_calls = 0
+    landmark_calls = 0
+    orig_detect = recognizer.detect_locations_rgb
+    orig_landmarks = recognizer.detect_landmarks_rgb
+
+    def spy_detect(rgb_frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+        nonlocal detect_calls
+        detect_calls += 1
+        return orig_detect(rgb_frame)
+
+    def spy_landmarks(
+        rgb_frame: np.ndarray, face_locations: Any = None, model: str = "large"
+    ) -> list[dict[str, list[tuple[int, int]]]]:
+        nonlocal landmark_calls
+        landmark_calls += 1
+        return orig_landmarks(rgb_frame, face_locations=face_locations, model=model)
+
+    recognizer.detect_locations_rgb = spy_detect  # type: ignore[method-assign]
+    recognizer.detect_landmarks_rgb = spy_landmarks  # type: ignore[method-assign]
+
+    # Hold _capture_lock (simulating active capture_enrollment_angle()).
+    with controller._capture_lock:
+        t0 = time.monotonic()
+        st, hdrs, body = _raw_request(
+            port, "GET", "/api/preview.jpg", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        elapsed = time.monotonic() - t0
+
+    assert st == 200
+    assert hdrs["content-type"] == "image/jpeg"
+    assert body.startswith(b"\xff\xd8")
+    assert elapsed < 1.0
+    assert detect_calls == 0
+    assert landmark_calls == 0
+
+
+def test_api_get_rejects_cross_site_and_foreign_origin_headers(
+    web_env: dict[str, Any],
+) -> None:
+    """P2: GET /api/* rejects Sec-Fetch-Site: cross-site and foreign Origin with 403 + close."""
+    port = web_env["port"]
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+    snap_name = "intruder_20261222_140000_123456.jpg"
+    (snaps_dir / snap_name).write_bytes(b"\xff\xd8SNAP\xff\xd9")
+
+    api_paths = (
+        "/api/cameras?refresh=1",
+        "/api/preview.jpg",
+        "/api/status",
+        "/api/i18n",
+        "/api/snapshots",
+        f"/api/snapshots/{snap_name}",
+    )
+
+    for path in api_paths:
+        # Cross-site Sec-Fetch-Site (case-insensitive) -> 403 + Connection: close.
+        for sfs in ("cross-site", "Cross-Site", "CROSS-SITE"):
+            st, hdrs, _ = _raw_request(
+                port,
+                "GET",
+                path,
+                headers={"Host": f"127.0.0.1:{port}", "Sec-Fetch-Site": sfs},
+            )
+            assert st == 403, f"Expected 403 for {path} with Sec-Fetch-Site={sfs}, got {st}"
+            assert hdrs.get("connection", "").lower() == "close"
+
+        # Foreign Origin -> 403 + Connection: close.
+        for bad_origin in (
+            "http://evil.example",
+            "https://attacker.test",
+            "null",
+            "http://127.0.0.1:1",
+        ):
+            st, hdrs, _ = _raw_request(
+                port,
+                "GET",
+                path,
+                headers={"Host": f"127.0.0.1:{port}", "Origin": bad_origin},
+            )
+            assert st == 403, f"Expected 403 for {path} with Origin={bad_origin}, got {st}"
+            assert hdrs.get("connection", "").lower() == "close"
+
+    # Legitimate same-origin, none, own Origin, and headerless requests continue working.
+    for extra in (
+        {},
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "none"},
+        {"Origin": f"http://127.0.0.1:{port}"},
+        {"Origin": f"http://localhost:{port}"},
+    ):
+        headers = {"Host": f"127.0.0.1:{port}", **extra}
+        st, _, _ = _raw_request(port, "GET", "/api/status", headers=headers)
+        assert st == 200
+        st, _, _ = _raw_request(port, "GET", "/api/preview.jpg", headers=headers)
+        assert st == 204
+
+
+def test_delete_with_body_rejected_with_400_and_connection_close(
+    web_env: dict[str, Any],
+) -> None:
+    """P3: DELETE with unexpected request body returns 400 + Connection: close (no desync)."""
+    port = web_env["port"]
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+    snap_name = "intruder_20261222_150000_123456.jpg"
+    (snaps_dir / snap_name).write_bytes(b"\xff\xd8KEEP\xff\xd9")
+
+    # 1. DELETE with Content-Length > 0 -> 400 + Connection: close; file untouched.
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap_name}",
+        headers=_auth_headers(web_env, json_ct=False),
+        body=b"unexpected-body",
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert (snaps_dir / snap_name).is_file()
+
+    # 2. DELETE with Transfer-Encoding: chunked -> 400 + Connection: close; file untouched.
+    chunked_headers = _auth_headers(web_env, json_ct=False)
+    chunked_headers["Transfer-Encoding"] = "chunked"
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap_name}",
+        headers=chunked_headers,
+        body=b"0\r\n\r\n",
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert (snaps_dir / snap_name).is_file()
+
+    # 3. DELETE with explicit Content-Length: 0 still succeeds cleanly.
+    zero_cl_headers = _auth_headers(web_env, json_ct=False)
+    zero_cl_headers["Content-Length"] = "0"
+    st, _, body = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap_name}",
+        headers=zero_cl_headers,
+    )
+    assert st == 200
+    assert json.loads(body)["ok"] is True
+    assert not (snaps_dir / snap_name).exists()
+
+
+def test_snapshot_filename_rejects_trailing_newline(web_env: dict[str, Any]) -> None:
+    """P3: \\Z anchor on SNAPSHOT_FILENAME_RE rejects trailing newline characters."""
+    from face_lock.web.controller import SNAPSHOT_FILENAME_RE
+
+    port = web_env["port"]
+    valid_name = "intruder_20261222_160000_123456.jpg"
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+    (snaps_dir / valid_name).write_bytes(b"\xff\xd8DATA\xff\xd9")
+
+    assert SNAPSHOT_FILENAME_RE.match(valid_name) is not None
+    assert SNAPSHOT_FILENAME_RE.match(f"{valid_name}\n") is None
+    assert SNAPSHOT_FILENAME_RE.fullmatch(f"{valid_name}\n") is None
+    assert FaceLockController._is_valid_snapshot_filename(f"{valid_name}\n") is False
+
+    # HTTP GET, DELETE, and bulk POST all reject filename with trailing newline (%0A / \n).
+    st, hdrs, _ = _raw_request(
+        port,
+        "GET",
+        f"/api/snapshots/{valid_name}%0A",
+        headers={"Host": f"127.0.0.1:{port}"},
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{valid_name}%0A",
+        headers=_auth_headers(web_env, json_ct=False),
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"filenames": [f"{valid_name}\n"]}).encode(),
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert (snaps_dir / valid_name).is_file()

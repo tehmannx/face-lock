@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
-TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
-TELEGRAM_BOT_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{5,64}$")
+TELEGRAM_TOKEN_RE = re.compile(r"\A\d+:[A-Za-z0-9_-]{20,}\Z")
+TELEGRAM_BOT_USERNAME_RE = re.compile(r"\A[A-Za-z0-9_]{5,64}\Z")
 
 _TELEGRAM_URL_TOKEN_RE = re.compile(r"(api\.telegram\.org/bot)[^/\s\"'<>]+")
 _BOT_TOKEN_PATTERN_RE = re.compile(r"\bbot\d{5,}:[A-Za-z0-9_-]+")
@@ -47,7 +47,7 @@ _ERROR_CODE_KEYS: dict[str, str] = {
 
 def is_valid_telegram_token(token: str) -> bool:
     """Validate Telegram bot token format strictly before interpolating into any URL."""
-    return isinstance(token, str) and bool(TELEGRAM_TOKEN_RE.match(token.strip()))
+    return isinstance(token, str) and bool(TELEGRAM_TOKEN_RE.fullmatch(token.strip()))
 
 
 def redact_token(text: str, token: str = "") -> str:
@@ -479,7 +479,7 @@ def discover_telegram_chat(
     raw_username = me_data["result"].get("username")
     bot_username = (
         raw_username
-        if isinstance(raw_username, str) and TELEGRAM_BOT_USERNAME_RE.match(raw_username)
+        if isinstance(raw_username, str) and TELEGRAM_BOT_USERNAME_RE.fullmatch(raw_username)
         else ""
     )
 
