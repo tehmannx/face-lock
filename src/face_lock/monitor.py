@@ -897,14 +897,17 @@ class MonitorEngine:
                 if transition.action is not None:
                     locked = self._handle_lock_action(transition.action, clean_frame, stop_event)
                     if locked and not stop_event.is_set():
-                        # Pause camera cleanly during lock and reopen capture on unlock
-                        # (NO os.execv, so Milestone 3's web UI + tray stay alive).
+                        # Release the camera handle BEFORE publishing paused_for_lock = True
+                        # so any caller or UI observing paused_for_lock is strictly guaranteed
+                        # the camera is already closed (NO os.execv; UI + tray stay alive).
+                        grabber.stop()
+                        grabber = None
                         with self._lock:
+                            if stop_event.is_set():
+                                break
                             self._paused_for_lock = True
                             self._latest_frame = None
                             self._latest_detections = ()
-                        grabber.stop()
-                        grabber = None
                         self._emit(
                             "paused_for_unlock",
                             "Monitoring paused — waiting for screen unlock.",

@@ -342,7 +342,7 @@ def test_walk_away_locks_without_snapshot_or_telegram_alert(tmp_path: Path) -> N
         # Advance deterministic clock past walk_away_seconds.
         now_value[0] = 31.0
         assert lock_called.wait(timeout=3.0)
-        assert engine.get_status().last_lock_reason == "walk_away"
+        assert _wait_until(lambda: engine.get_status().last_lock_reason == "walk_away")
     finally:
         engine.stop()
 
@@ -809,7 +809,7 @@ def test_intruder_guard_full_res_owner_rescue_aborts_lock_and_refreshes_owner_gr
     surf_engine.start(armed=True)
     try:
         assert surf_locked.wait(timeout=3.0)
-        assert surf_engine.get_status().last_lock_reason == "shoulder_surf"
+        assert _wait_until(lambda: surf_engine.get_status().last_lock_reason == "shoulder_surf")
     finally:
         surf_engine.stop()
 
