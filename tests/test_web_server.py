@@ -2609,3 +2609,34 @@ def test_post_settings_updates_running_engine_interval_and_max_snapshots(
     assert controller._engine is engine
     assert engine._config.interval == 0.42
     assert engine._snapshot_store.max_snapshots == 12
+
+
+def test_server_bind_avoids_reverse_dns_getfqdn_stall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FaceLockHTTPServer.server_bind() skips socket.getfqdn() to avoid 35s macOS DNS stalls."""
+    import socket
+
+    def _forbid_getfqdn(_name: str = "") -> str:
+        raise AssertionError("socket.getfqdn() must not be called during 127.0.0.1 bind")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_getfqdn)
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FakeCamera(),
+        annotate_preview=False,
+    )
+    server = create_web_server(controller, port=0)
+    try:
+        assert server.server_name == "127.0.0.1"
+        assert server.server_port == server.bound_port
+        assert server.bound_port > 0
+    finally:
+        server.server_close()
+        controller.shutdown()

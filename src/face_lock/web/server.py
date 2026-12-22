@@ -18,6 +18,7 @@ import importlib.resources
 import json
 import logging
 import secrets
+import socketserver
 import urllib.parse
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -52,6 +53,13 @@ class FaceLockHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        """Bind to ``127.0.0.1`` without ``HTTPServer``'s slow reverse-DNS ``getfqdn()`` call."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def __init__(
         self,

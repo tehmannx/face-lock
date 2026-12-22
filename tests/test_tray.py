@@ -413,6 +413,8 @@ def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
     stop_calls: list[str] = []
     created_controller: list[FaceLockController] = []
     quit_callbacks: list[Any] = []
+    driver_errors: list[BaseException] = []
+    driver_holder: list[threading.Thread] = []
     headless_entered = threading.Event()
 
     class _FailingTray:
@@ -440,31 +442,35 @@ def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
         created_controller.append(ctrl)
         return ctrl
 
+    def trigger_status_and_shutdown() -> None:
+        try:
+            ctrl = created_controller[0]
+            # Invoke status listener both synchronously and via async controller update.
+            assert ctrl._on_status_change is not None
+            ctrl._on_status_change()
+            ctrl.update_config({"language": "fr"})
+            assert quit_callbacks
+        except BaseException as exc:
+            driver_errors.append(exc)
+        finally:
+            # Always trigger _request_shutdown so run_ui_app() can never hang on failure.
+            if quit_callbacks:
+                quit_callbacks[0]()
+
     orig_warning = app_mod.logger.warning
 
     def spy_warning(msg: str, *args: Any, **kwargs: Any) -> None:
         orig_warning(msg, *args, **kwargs)
-        if "falling back to headless mode" in msg:
+        if "falling back to headless mode" in msg and not headless_entered.is_set():
             headless_entered.set()
+            driver = threading.Thread(target=trigger_status_and_shutdown, daemon=True)
+            driver_holder.append(driver)
+            driver.start()
 
     monkeypatch.setattr(app_mod, "load_dotenv", lambda: None)
     monkeypatch.setattr(app_mod, "FaceLockTray", _FailingTray)
     monkeypatch.setattr(app_mod, "FaceLockController", fake_controller)
     monkeypatch.setattr(app_mod.logger, "warning", spy_warning)
-
-    def trigger_status_and_shutdown() -> None:
-        assert headless_entered.wait(timeout=5.0)
-        ctrl = created_controller[0]
-        # Invoke status listener both synchronously and via async controller update.
-        assert ctrl._on_status_change is not None
-        ctrl._on_status_change()
-        ctrl.update_config({"language": "fr"})
-        # Trigger clean shutdown via _request_shutdown (also checks tray_ref is cleared).
-        assert quit_callbacks
-        quit_callbacks[0]()
-
-    driver = threading.Thread(target=trigger_status_and_shutdown, daemon=True)
-    driver.start()
 
     rc = app_mod.run_ui_app(
         port=0,
@@ -474,7 +480,12 @@ def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
         encodings_path=tmp_path / "encodings.npz",
         snapshots_dir=tmp_path / "snapshots",
     )
-    driver.join(timeout=5.0)
+    assert driver_holder, "Expected headless fallback warning to launch driver thread"
+    driver_holder[0].join(timeout=5.0)
+    assert not driver_holder[0].is_alive()
+
+    if driver_errors:
+        raise driver_errors[0]
 
     assert rc == 0
     assert headless_entered.is_set()
