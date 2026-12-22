@@ -172,9 +172,9 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _check_api_get_origin(self) -> bool:
-        """Reject cross-site / foreign-origin simple GET requests to ``/api/*``."""
+        """Reject cross-site / same-site / foreign-origin simple GETs to ``/api/*``."""
         sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch_site == "cross-site":
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"error": "Forbidden: cross-site API request rejected."},

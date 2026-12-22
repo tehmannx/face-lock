@@ -258,10 +258,15 @@ class FaceLockController:
             max_snapshots=self._config.max_snapshots,
         )
 
-        # Locks: _capture_lock serializes enrollment recognition/encoding calls so
-        # non-thread-safe dlib models never run concurrently; _op_lock serializes
-        # lifecycle mutations (arm/disarm/enroll/config); _events_lock is leaf-level.
-        # Strict lock ordering: _capture_lock -> _op_lock -> _events_lock.
+        # Lock hierarchy (strictly deadlock-free):
+        #   - _camera_lock  -> _op_lock -> _events_lock
+        #   - _capture_lock -> _op_lock -> _events_lock
+        # _camera_lock and _capture_lock are NEVER nested inside each other.
+        # _camera_lock serializes hardware camera probing (list_cameras) against
+        # camera-opening lifecycle mutations (arm, start_enrollment, camera_index
+        # switches); get_status() and get_preview_jpeg() NEVER acquire _camera_lock.
+        # _capture_lock serializes enrollment recognition/encoding calls.
+        self._camera_lock = threading.Lock()
         self._capture_lock = threading.Lock()
         self._op_lock = threading.RLock()
         self._events_lock = threading.Lock()
@@ -475,34 +480,47 @@ class FaceLockController:
             info = self._engine.get_active_camera_info()
             if info is not None:
                 return info
+            eng_status = self._engine.get_status()
+            if eng_status.running and not eng_status.paused_for_lock:
+                return self._config.camera_index, None
         return None, None
 
     def get_cameras(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return cached or freshly probed cameras without double-opening the active camera."""
-        with self._op_lock:
-            selected_index = self._config.camera_index
-            if not refresh and self._cameras_cache is not None:
+        if not refresh:
+            with self._op_lock:
+                if self._cameras_cache is not None:
+                    return {
+                        "cameras": [dict(cam) for cam in self._cameras_cache],
+                        "selected_index": self._config.camera_index,
+                    }
+
+        with self._camera_lock:
+            with self._op_lock:
+                if not refresh and self._cameras_cache is not None:
+                    return {
+                        "cameras": [dict(cam) for cam in self._cameras_cache],
+                        "selected_index": self._config.camera_index,
+                    }
+                active_index, active_resolution = self._active_camera_info_locked()
+
+            # Probe hardware under _camera_lock (outside _op_lock) so concurrent
+            # refreshes and camera-opening lifecycle mutations never double-open a
+            # device or race OpenCV's global log level, while /api/status stays unblocked.
+            # When using the default camera factory, pass opener=None so list_cameras()
+            # uses allow_fallback=False (strict DirectShow on Windows, never MSMF).
+            detected = list_cameras(
+                active_index=active_index,
+                active_resolution=active_resolution,
+                opener=None if self._uses_default_camera_factory else self._camera_factory,
+            )
+
+            with self._op_lock:
+                self._cameras_cache = [dict(cam) for cam in detected]
                 return {
-                    "cameras": [dict(cam) for cam in self._cameras_cache],
-                    "selected_index": selected_index,
+                    "cameras": [dict(cam) for cam in detected],
+                    "selected_index": self._config.camera_index,
                 }
-            active_index, active_resolution = self._active_camera_info_locked()
-
-        # Probe hardware outside _op_lock so USB driver latency never stalls /api/status.
-        # When using the default camera factory, pass opener=None so list_cameras() uses
-        # allow_fallback=False (strict DirectShow on Windows, never falling back to MSMF).
-        detected = list_cameras(
-            active_index=active_index,
-            active_resolution=active_resolution,
-            opener=None if self._uses_default_camera_factory else self._camera_factory,
-        )
-
-        with self._op_lock:
-            self._cameras_cache = [dict(cam) for cam in detected]
-            return {
-                "cameras": [dict(cam) for cam in detected],
-                "selected_index": self._config.camera_index,
-            }
 
     def _open_enrollment_grabber_locked(self, camera_index: int) -> _FrameGrabber:
         try:
@@ -765,7 +783,7 @@ class FaceLockController:
 
     def arm(self) -> dict[str, Any]:
         """Start monitoring and arm protection (requires enrolled face encodings)."""
-        with self._op_lock:
+        with self._camera_lock, self._op_lock:
             if self._enrolling:
                 raise ControllerError(
                     "Finish or cancel face enrollment before arming.",
@@ -839,8 +857,9 @@ class FaceLockController:
             raise ConfigError("Configuration payload must be a JSON object.")
 
         notify_on_error = False
+        cam_ctx: Any = self._camera_lock if "camera_index" in payload else contextlib.nullcontext()
         try:
-            with self._op_lock:
+            with cam_ctx, self._op_lock:
                 candidate = replace(self._config)
 
                 if "mode" in payload:
@@ -1036,25 +1055,38 @@ class FaceLockController:
 
     def start_enrollment(self) -> dict[str, Any]:
         """Stop monitoring cleanly and open camera for guided 3-angle enrollment."""
-        with self._op_lock:
-            try:
-                self._recognizer.ensure_ready()
-            except FaceEngineImportError as exc:
-                self._last_error = str(exc)
-                raise ControllerError(str(exc), status_code=500) from exc
+        notify_on_error = False
+        try:
+            with self._camera_lock, self._op_lock:
+                try:
+                    self._recognizer.ensure_ready()
+                except FaceEngineImportError as exc:
+                    self._last_error = str(exc)
+                    raise ControllerError(str(exc), status_code=500) from exc
 
-            # Release monitor camera first so camera is NEVER double-opened.
-            self._stop_monitor_locked()
-            self._close_enrollment_grabber_locked()
+                had_active = self._enrolling or (self._engine is not None)
 
-            self._enrollment_grabber = self._open_enrollment_grabber_locked(
-                self._config.camera_index
-            )
-            self._enrollment_gen += 1
-            self._reset_enrollment_state_locked()
-            self._enrolling = True
-            self._last_error = ""
-            snapshot = self._enrollment_snapshot_locked()
+                # Release monitor camera first so camera is NEVER double-opened.
+                self._stop_monitor_locked()
+                self._close_enrollment_grabber_locked()
+
+                # Clear enrollment state right after stopping prior camera owners so a
+                # failed camera open never wedges _enrolling=True or retains stale poses.
+                self._enrolling = False
+                self._enrollment_gen += 1
+                self._reset_enrollment_state_locked()
+                notify_on_error = had_active
+
+                self._enrollment_grabber = self._open_enrollment_grabber_locked(
+                    self._config.camera_index
+                )
+                self._enrolling = True
+                self._last_error = ""
+                snapshot = self._enrollment_snapshot_locked()
+        except ControllerError:
+            if notify_on_error:
+                self._notify_status_change()
+            raise
 
         self._record_event("enrollment_started", "Face scan started.")
         self._notify_status_change()

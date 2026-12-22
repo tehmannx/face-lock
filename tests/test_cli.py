@@ -179,3 +179,41 @@ def test_cli_reset_directory_returns_clean_error(
     captured = capsys.readouterr()
     assert "ERROR:" in captured.err
     assert "directory" in captured.err
+
+
+def test_cli_test_telegram_passes_resolved_language_to_notifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P3: CLI --test-telegram passes resolve_language(config.language) to TelegramNotifier."""
+    from face_lock.config import save_config
+
+    cfg_path = tmp_path / "config.json"
+    save_config(
+        AppConfig(
+            telegram_token="123456:AAH_ValidBotToken_1234567890",
+            telegram_chat_id="987654",
+            language="de",
+        ),
+        cfg_path,
+    )
+    monkeypatch.delenv("FACEGUARD_TG_TOKEN", raising=False)
+    monkeypatch.delenv("FACEGUARD_TG_CHAT_ID", raising=False)
+    monkeypatch.setattr(cli, "load_dotenv", lambda env_path=None: None)
+
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _SpyNotifier:
+        def __init__(self, token: str, chat_id: str, **kwargs: object) -> None:
+            captured_kwargs.append({"token": token, "chat_id": chat_id, **kwargs})
+            self.is_configured = True
+
+        def send_test_alert(self) -> NotificationResult:
+            return NotificationResult(sent=True)
+
+    monkeypatch.setattr(cli, "TelegramNotifier", _SpyNotifier)
+
+    rc = cli.main(["--test-telegram", "--config", str(cfg_path)])
+    assert rc == 0
+    assert "successfully" in capsys.readouterr().out
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["language"] == "de"

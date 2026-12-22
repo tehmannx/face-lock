@@ -2055,8 +2055,8 @@ def test_api_get_rejects_cross_site_and_foreign_origin_headers(
     )
 
     for path in api_paths:
-        # Cross-site Sec-Fetch-Site (case-insensitive) -> 403 + Connection: close.
-        for sfs in ("cross-site", "Cross-Site", "CROSS-SITE"):
+        # Cross-site & cross-port same-site Sec-Fetch-Site -> 403 + Connection: close.
+        for sfs in ("cross-site", "Cross-Site", "CROSS-SITE", "same-site", "Same-Site"):
             st, hdrs, _ = _raw_request(
                 port,
                 "GET",
@@ -2191,3 +2191,260 @@ def test_snapshot_filename_rejects_trailing_newline(web_env: dict[str, Any]) -> 
     assert st == 400
     assert hdrs.get("connection", "").lower() == "close"
     assert (snaps_dir / valid_name).is_file()
+
+
+def test_start_enrollment_camera_failure_cleans_up_state_and_notifies_tray(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: start_enrollment() open failure clears _enrolling, bumps gen, resets poses & notifies."""
+    from face_lock.storage import save_encodings
+    from face_lock.web.controller import ControllerError
+
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    camera_open_ok = [True]
+    status_notifications: list[dict[str, Any]] = []
+    controller_holder: list[FaceLockController] = []
+
+    def on_status_change() -> None:
+        if controller_holder:
+            status_notifications.append(controller_holder[0].get_status())
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        return _FakeCamera(opened=camera_open_ok[0])
+
+    recognizer = _FakeRecognizer()
+    enc_path = tmp_path / "encodings.npz"
+    save_encodings([recognizer.owner_vec.copy()], path=enc_path)
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=enc_path,
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=recognizer,  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=camera_factory,
+        on_status_change=on_status_change,
+        annotate_preview=False,
+    )
+    controller_holder.append(controller)
+
+    try:
+        # Scenario A: Already enrolling with a captured pose -> restart fails with 503.
+        controller.start_enrollment()
+        recognizer.pose_yaw = 0.02
+        cap_res = controller.capture_enrollment_angle("center")
+        assert cap_res["accepted"] is True
+        assert cap_res["captured_count"] == 1
+        assert cap_res["baseline_yaw"] is not None
+        prev_gen = controller._enrollment_gen
+
+        time.sleep(0.05)
+        status_notifications.clear()
+        camera_open_ok[0] = False
+
+        with pytest.raises(ControllerError) as exc_info:
+            controller.start_enrollment()
+        assert exc_info.value.status_code == 503
+
+        # Enrollment state MUST be completely cleaned up (never wedged _enrolling=True).
+        assert controller._enrolling is False
+        assert controller._enrollment_gen > prev_gen
+        st_after_a = controller.get_status()
+        assert st_after_a["enrolling"] is False
+        assert st_after_a["state"] == "disarmed"
+        assert st_after_a["enrollment"]["active"] is False
+        assert st_after_a["enrollment"]["captured_count"] == 0
+        assert st_after_a["enrollment"]["baseline_yaw"] is None
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(
+            snap["enrolling"] is False and snap["state"] == "disarmed"
+            for snap in status_notifications
+        ):
+            time.sleep(0.01)
+        assert status_notifications
+        assert status_notifications[-1]["enrolling"] is False
+
+        # Subsequent arm() succeeds with ZERO 409 once camera recovers!
+        camera_open_ok[0] = True
+        armed_status = controller.arm()
+        assert armed_status["armed"] is True
+
+        # Scenario B: Currently armed -> start_enrollment() stops monitor, open fails (503)
+        # and fires status listener so tray transitions cleanly from ACTIVE to PAUSED.
+        time.sleep(0.05)
+        status_notifications.clear()
+        camera_open_ok[0] = False
+
+        with pytest.raises(ControllerError) as exc_info_b:
+            controller.start_enrollment()
+        assert exc_info_b.value.status_code == 503
+
+        st_after_b = controller.get_status()
+        assert st_after_b["armed"] is False
+        assert st_after_b["running"] is False
+        assert st_after_b["enrolling"] is False
+        assert st_after_b["state"] == "disarmed"
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(
+            snap["armed"] is False and snap["state"] == "disarmed"
+            for snap in status_notifications
+        ):
+            time.sleep(0.01)
+        assert status_notifications
+        assert status_notifications[-1]["armed"] is False
+        assert status_notifications[-1]["state"] == "disarmed"
+    finally:
+        controller.shutdown()
+
+
+def test_get_cameras_serializes_probes_and_lifecycle_opens_without_blocking_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: _camera_lock serializes list_cameras() and lifecycle opens while status stays free."""
+    from face_lock.storage import save_encodings
+    from face_lock.web import controller as controller_mod
+
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    probe_lock = threading.Lock()
+    probe_in_flight = 0
+    max_probe_in_flight = 0
+    probe_calls = 0
+    probe_entered = threading.Event()
+    release_probe = threading.Event()
+    camera_open_events: list[tuple[str, int]] = []
+
+    def spy_list_cameras(**kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal probe_in_flight, max_probe_in_flight, probe_calls
+        with probe_lock:
+            probe_in_flight += 1
+            probe_calls += 1
+            max_probe_in_flight = max(max_probe_in_flight, probe_in_flight)
+        probe_entered.set()
+        release_probe.wait(timeout=5.0)
+        try:
+            return [
+                {"index": 0, "name": "Camera 1", "resolution": [640, 480], "active": False},
+                {"index": 1, "name": "Camera 2", "resolution": [640, 480], "active": False},
+            ]
+        finally:
+            with probe_lock:
+                probe_in_flight -= 1
+
+    monkeypatch.setattr(controller_mod, "list_cameras", spy_list_cameras)
+
+    def spy_camera_factory(index: int) -> _FakeCamera:
+        with probe_lock:
+            # A lifecycle camera open must NEVER overlap with an active list_cameras() probe!
+            assert probe_in_flight == 0, "Lifecycle camera open overlapped with list_cameras()!"
+            camera_open_events.append(("open", index))
+        return _FakeCamera(opened=True)
+
+    recognizer = _FakeRecognizer()
+    enc_path = tmp_path / "encodings.npz"
+    save_encodings([recognizer.owner_vec.copy()], path=enc_path)
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=enc_path,
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=recognizer,  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=spy_camera_factory,
+        annotate_preview=False,
+    )
+
+    try:
+        # Part 1: Two concurrent refresh=True probes serialize (max_probe_in_flight == 1),
+        # while get_status() returns immediately unblocked during the probe.
+        results: list[dict[str, Any]] = []
+
+        def do_refresh() -> None:
+            results.append(controller.get_cameras(refresh=True))
+
+        t1 = threading.Thread(target=do_refresh, daemon=True)
+        t2 = threading.Thread(target=do_refresh, daemon=True)
+        t1.start()
+        assert probe_entered.wait(timeout=3.0)
+        t2.start()
+
+        # get_status() must NOT block while list_cameras() holds _camera_lock!
+        t0 = time.monotonic()
+        st = controller.get_status()
+        assert st["state"] == "disarmed"
+        assert (time.monotonic() - t0) < 0.5
+
+        release_probe.set()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        assert len(results) == 2
+        assert probe_calls == 2
+        assert max_probe_in_flight == 1
+
+        # Part 2: Cached get_cameras(refresh=False) returns immediately even if _camera_lock held.
+        with controller._camera_lock:
+            t0 = time.monotonic()
+            cached = controller.get_cameras(refresh=False)
+            assert (time.monotonic() - t0) < 0.5
+            assert len(cached["cameras"]) == 2
+
+        # Part 3: Lifecycle camera opens (start_enrollment, arm, camera_index switch) wait
+        # cleanly for an in-progress probe to finish before opening hardware, while
+        # get_status() stays unblocked the entire time.
+        for op_name, op_fn in (
+            ("start_enrollment", controller.start_enrollment),
+            ("update_camera_index", lambda: controller.update_config({"camera_index": 1})),
+            ("arm", lambda: (controller.cancel_enrollment(), controller.arm())),
+        ):
+            probe_entered.clear()
+            release_probe.clear()
+            op_done = threading.Event()
+            op_errors: list[Exception] = []
+
+            def run_op(
+                fn: Any = op_fn,
+                errs: list[Exception] = op_errors,
+                done: threading.Event = op_done,
+            ) -> None:
+                try:
+                    fn()
+                except Exception as exc:
+                    errs.append(exc)
+                finally:
+                    done.set()
+
+            tp = threading.Thread(
+                target=lambda: controller.get_cameras(refresh=True), daemon=True
+            )
+            tp.start()
+            assert probe_entered.wait(timeout=3.0)
+
+            to = threading.Thread(target=run_op, daemon=True)
+            to.start()
+            # Give the lifecycle thread a moment to block on _camera_lock (NOT _op_lock).
+            time.sleep(0.04)
+            assert not op_done.is_set(), f"{op_name} must serialize behind active probe"
+
+            # get_status() remains completely unblocked even with probe + waiting lifecycle op!
+            t0 = time.monotonic()
+            _ = controller.get_status()
+            assert (time.monotonic() - t0) < 0.5
+
+            release_probe.set()
+            tp.join(timeout=3.0)
+            to.join(timeout=3.0)
+            assert op_errors == [], f"{op_name} raised {op_errors}"
+            assert op_done.is_set()
+
+        assert max_probe_in_flight == 1
+        assert len(camera_open_events) >= 3
+    finally:
+        release_probe.set()
+        controller.shutdown()

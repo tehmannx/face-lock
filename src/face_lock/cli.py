@@ -19,6 +19,7 @@ from face_lock.config import (
     load_dotenv,
 )
 from face_lock.enrollment import run_cli_enrollment
+from face_lock.i18n import resolve_language
 from face_lock.lockers import UnsupportedPlatformError, get_screen_locker
 from face_lock.monitor import PREVIEW_WIDTH, MonitorEngine, MonitorEvent
 from face_lock.notifier import TelegramNotifier
@@ -281,7 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if args.test_telegram:
-        notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+        notifier = TelegramNotifier(
+        config.telegram_token,
+        config.telegram_chat_id,
+        language=resolve_language(config.language),
+    )
         if not notifier.is_configured:
             print(
                 "ERROR: Telegram credentials not configured. Set FACEGUARD_TG_TOKEN and "
@@ -334,7 +339,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         directory=args.snapshots_dir,
         max_snapshots=config.max_snapshots,
     )
-    notifier = TelegramNotifier(config.telegram_token, config.telegram_chat_id)
+    notifier = TelegramNotifier(
+        config.telegram_token,
+        config.telegram_chat_id,
+        language=resolve_language(config.language),
+    )
 
     engine = MonitorEngine(
         known_encodings,

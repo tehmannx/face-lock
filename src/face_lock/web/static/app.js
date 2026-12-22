@@ -2222,25 +2222,43 @@
     pollPreview();
   });
 
+  async function selectModeCard(card) {
+    const mode = card.getAttribute("data-mode");
+    const payload = { mode: mode };
+    if (mode === "walk_away") {
+      payload.walk_away_seconds = Number(walkAwayInput.value) || 30;
+    }
+    try {
+      const cfg = await apiRequest("POST", "/api/settings", payload);
+      applyConfigToForm(cfg);
+      await pollStatus();
+      showToast(t("mode.switched_toast", { mode: modeLabel(mode) }), false);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   modeCards.forEach(function (card) {
-    card.addEventListener("click", async function (ev) {
+    card.addEventListener("click", function (ev) {
       if (ev.target === walkAwayInput) {
         return;
       }
-      const mode = card.getAttribute("data-mode");
-      const payload = { mode: mode };
-      if (mode === "walk_away") {
-        payload.walk_away_seconds = Number(walkAwayInput.value) || 30;
-      }
-      try {
-        const cfg = await apiRequest("POST", "/api/settings", payload);
-        applyConfigToForm(cfg);
-        await pollStatus();
-        showToast(t("mode.switched_toast", { mode: modeLabel(mode) }), false);
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      selectModeCard(card);
     });
+    if (card.tagName !== "BUTTON") {
+      card.addEventListener("keydown", function (ev) {
+        if (
+          ev.target === walkAwayInput ||
+          (ev.target && ev.target.closest && ev.target.closest("#walk-away-input"))
+        ) {
+          return;
+        }
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectModeCard(card);
+        }
+      });
+    }
   });
 
   walkAwayInput.addEventListener("change", async function () {
