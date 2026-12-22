@@ -99,18 +99,22 @@
       </div>
 
       <div class="setup-tg-box">
-        <p class="step-help">
-          Message <strong>@BotFather</strong> on Telegram → <code>/newbot</code> to get a bot token,
-          send one message to your bot, then enter your Chat ID below.
-        </p>
+        <ol class="tg-steps-list">
+          <li>Message <strong>@BotFather</strong> → <code>/newbot</code>, copy your <strong>Bot Token</strong>, and paste it below.</li>
+          <li>Click <strong>Auto-Detect Chat ID</strong>, tap <strong>Start</strong> in your bot, and FaceLock fills it automatically.</li>
+        </ol>
         <div class="field">
           <label for="onboard-tg-token">Bot Token</label>
           <input id="onboard-tg-token" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef...">
         </div>
         <div class="field">
           <label for="onboard-tg-chat">Chat ID</label>
-          <input id="onboard-tg-chat" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+          <div class="input-with-btn">
+            <input id="onboard-tg-chat" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+            <button id="onboard-tg-detect-btn" class="btn btn-secondary btn-sm btn-nowrap" type="button">Auto-Detect Chat ID</button>
+          </div>
         </div>
+        <div id="onboard-tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
         <div class="btn-row">
           <button id="onboard-tg-test-btn" class="btn btn-secondary btn-sm" type="button">Send Test Alert</button>
           <span id="onboard-tg-feedback" class="feedback-text" aria-live="polite"></span>
@@ -323,19 +327,23 @@
             </div>
 
             <div class="step-box">
-              <p class="step-title">Step 1 · Bot Credentials</p>
-              <p class="step-help">
-                Message <strong>@BotFather</strong> on Telegram → <code>/newbot</code>, send one message to your bot,
-                then enter your Bot Token and Chat ID.
-              </p>
+              <p class="step-title">Step 1 · Bot Token &amp; Chat ID</p>
+              <ol class="tg-steps-list">
+                <li>Message <strong>@BotFather</strong> → <code>/newbot</code>, copy your <strong>Bot Token</strong>, and paste it below.</li>
+                <li>Click <strong>Auto-Detect Chat ID</strong>, tap <strong>Start</strong> in your bot, and FaceLock fills it automatically.</li>
+              </ol>
               <div class="field">
                 <label for="tg-token-input">Bot Token</label>
                 <input id="tg-token-input" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef...">
               </div>
               <div class="field">
                 <label for="tg-chat-input">Chat ID</label>
-                <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+                <div class="input-with-btn">
+                  <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789">
+                  <button id="tg-detect-btn" class="btn btn-secondary btn-sm btn-nowrap" type="button">Auto-Detect Chat ID</button>
+                </div>
               </div>
+              <div id="tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
               <div class="btn-row">
                 <button id="save-tg-btn" class="btn btn-secondary" type="button">Save Credentials</button>
                 <button id="clear-tg-btn" class="btn btn-ghost hidden" type="button">Clear Token</button>

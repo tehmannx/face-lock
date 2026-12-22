@@ -14,6 +14,9 @@
   const SCAN_TOTAL = 6;
   const SCAN_POLL_MS = 350;
   const YAW_GAUGE_MAX = 0.25;
+  const TG_DETECT_POLL_MS = 2500;
+  const TG_DETECT_TIMEOUT_MS = 60000;
+  const TG_BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,64}$/;
   const POSE_KEYS = ["left", "center", "right"];
   const POSE_COPY = {
     idle: {
@@ -43,6 +46,12 @@
   let previewInFlight = false;
   let captureInFlight = false;
   let toastTimer = null;
+
+  // Telegram Auto-Detect polling state
+  let tgDetectTimer = null;
+  let tgDetectInFlight = false;
+  let tgDetectSessionId = 0;
+  let tgDetectActiveContext = null;
 
   // Onboarding & Scan state
   let inOnboardingStep2 = false;
@@ -87,6 +96,8 @@
 
   const onboardTgToken = document.getElementById("onboard-tg-token");
   const onboardTgChat = document.getElementById("onboard-tg-chat");
+  const onboardTgDetectBtn = document.getElementById("onboard-tg-detect-btn");
+  const onboardTgDetectBox = document.getElementById("onboard-tg-detect-box");
   const onboardTgTestBtn = document.getElementById("onboard-tg-test-btn");
   const onboardTgFeedback = document.getElementById("onboard-tg-feedback");
   const onboardSaveContinueBtn = document.getElementById("onboard-save-continue-btn");
@@ -132,6 +143,8 @@
   const tgStatusPill = document.getElementById("tg-status-pill");
   const tgTokenInput = document.getElementById("tg-token-input");
   const tgChatInput = document.getElementById("tg-chat-input");
+  const tgDetectBtn = document.getElementById("tg-detect-btn");
+  const tgDetectBox = document.getElementById("tg-detect-box");
   const saveTgBtn = document.getElementById("save-tg-btn");
   const clearTgBtn = document.getElementById("clear-tg-btn");
   const testTgBtn = document.getElementById("test-tg-btn");
@@ -231,6 +244,9 @@
   }
 
   function setActiveTab(tabName) {
+    if (tabName !== "settings") {
+      stopTelegramDetect(false);
+    }
     activeTab = tabName;
     tabBtns.forEach(function (btn) {
       const isSelected = btn.getAttribute("data-tab") === tabName;
@@ -427,6 +443,7 @@
 
   function showOnboardingStep(stepNum) {
     if (stepNum === 1) {
+      stopTelegramDetect(true);
       inOnboardingStep2 = false;
       stepPill1.className = "step-pill active";
       stepPill2.className = "step-pill";
@@ -917,6 +934,207 @@
     await pollStatus();
   }
 
+  function getTelegramUI(context) {
+    if (context === "onboarding") {
+      return {
+        tokenInput: onboardTgToken,
+        chatInput: onboardTgChat,
+        detectBtn: onboardTgDetectBtn,
+        detectBox: onboardTgDetectBox,
+        testBtn: onboardTgTestBtn,
+        feedbackEl: onboardTgFeedback,
+      };
+    }
+    return {
+      tokenInput: tgTokenInput,
+      chatInput: tgChatInput,
+      detectBtn: tgDetectBtn,
+      detectBox: tgDetectBox,
+      testBtn: testTgBtn,
+      feedbackEl: tgTestFeedback,
+    };
+  }
+
+  function clearTelegramDetectBox(boxEl) {
+    if (!boxEl) {
+      return;
+    }
+    boxEl.textContent = "";
+    boxEl.className = "detect-box hidden";
+  }
+
+  function stopTelegramDetect(clearBox) {
+    tgDetectSessionId += 1;
+    if (tgDetectTimer) {
+      clearTimeout(tgDetectTimer);
+      tgDetectTimer = null;
+    }
+    const prevContext = tgDetectActiveContext;
+    tgDetectActiveContext = null;
+    tgDetectInFlight = false;
+    ["onboarding", "settings"].forEach(function (ctx) {
+      const ui = getTelegramUI(ctx);
+      if (ui.detectBtn) {
+        ui.detectBtn.disabled = false;
+        ui.detectBtn.textContent = "Auto-Detect Chat ID";
+      }
+      if (clearBox && (prevContext === null || prevContext === ctx)) {
+        clearTelegramDetectBox(ui.detectBox);
+      }
+    });
+  }
+
+  function renderTelegramDetectBox(ui, kind, opts) {
+    const box = ui.detectBox;
+    box.textContent = "";
+    if (kind === "waiting") {
+      box.className = "detect-box detect-waiting";
+      const msg = document.createElement("span");
+      msg.textContent =
+        opts && opts.botUsername
+          ? "Waiting for you to tap Start…"
+          : (opts && opts.message) || "Open your bot in Telegram, tap Start, and send any message.";
+      box.appendChild(msg);
+
+      const actions = document.createElement("div");
+      actions.className = "detect-actions";
+      if (opts && opts.botUsername && TG_BOT_USERNAME_RE.test(opts.botUsername)) {
+        const link = document.createElement("a");
+        link.className = "btn btn-primary btn-sm detect-open-link";
+        link.href = "https://t.me/" + opts.botUsername;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open @" + opts.botUsername + " in Telegram";
+        actions.appendChild(link);
+      }
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "btn btn-ghost btn-sm";
+      stopBtn.textContent = "Stop";
+      stopBtn.addEventListener("click", function () {
+        stopTelegramDetect(true);
+      });
+      actions.appendChild(stopBtn);
+      box.appendChild(actions);
+      return;
+    }
+
+    if (kind === "found") {
+      box.className = "detect-box detect-ok";
+      const label = opts && opts.chatLabel ? " (" + opts.chatLabel + ")" : "";
+      box.textContent = "Chat ID detected ✓" + label;
+      return;
+    }
+
+    box.className = "detect-box " + (kind === "warn" ? "detect-warn" : "detect-err");
+    box.textContent = (opts && opts.message) || "Could not auto-detect Chat ID.";
+  }
+
+  async function startTelegramDetect(context) {
+    stopTelegramDetect(false);
+    const ui = getTelegramUI(context);
+    const mySession = tgDetectSessionId;
+    const deadline = Date.now() + TG_DETECT_TIMEOUT_MS;
+    tgDetectActiveContext = context;
+    ui.detectBtn.disabled = true;
+    ui.detectBtn.textContent = "Checking…";
+    ui.feedbackEl.textContent = "";
+    ui.feedbackEl.className = "feedback-text";
+
+    async function pollOnce() {
+      if (mySession !== tgDetectSessionId || tgDetectInFlight) {
+        return;
+      }
+      tgDetectInFlight = true;
+      const payload = {};
+      const rawToken = ui.tokenInput.value.trim();
+      if (rawToken) {
+        payload.tg_token = rawToken;
+      }
+
+      let res;
+      try {
+        res = await apiRequest("POST", "/api/telegram/detect", payload);
+      } catch (err) {
+        tgDetectInFlight = false;
+        if (mySession !== tgDetectSessionId) {
+          return;
+        }
+        stopTelegramDetect(false);
+        renderTelegramDetectBox(ui, "error", { message: err.message });
+        return;
+      }
+      tgDetectInFlight = false;
+
+      if (mySession !== tgDetectSessionId) {
+        return;
+      }
+
+      if (res.status === "found" && res.chat_id) {
+        onboardTgChat.value = String(res.chat_id);
+        tgChatInput.value = String(res.chat_id);
+        stopTelegramDetect(false);
+        renderTelegramDetectBox(ui, "found", { chatLabel: res.chat_label || "" });
+        ui.testBtn.disabled = false;
+        return;
+      }
+
+      if (res.status === "waiting_for_message") {
+        ui.detectBtn.textContent = "Waiting…";
+        renderTelegramDetectBox(ui, "waiting", {
+          botUsername: res.bot_username || "",
+          message: res.message || "",
+        });
+        if (Date.now() >= deadline) {
+          stopTelegramDetect(false);
+          renderTelegramDetectBox(ui, "warn", {
+            message:
+              "Timed out waiting for a message. Tap Start in your bot and click Auto-Detect Chat ID again.",
+          });
+          return;
+        }
+        tgDetectTimer = setTimeout(pollOnce, TG_DETECT_POLL_MS);
+        return;
+      }
+
+      stopTelegramDetect(false);
+      const kind = res.status === "missing_token" || res.status === "webhook_conflict" ? "warn" : "error";
+      renderTelegramDetectBox(ui, kind, {
+        message: res.message || "Could not auto-detect Chat ID.",
+      });
+    }
+
+    await pollOnce();
+  }
+
+  async function runTelegramTest(context) {
+    const ui = getTelegramUI(context);
+    ui.testBtn.disabled = true;
+    ui.testBtn.textContent = "Sending…";
+    ui.feedbackEl.textContent = "";
+    ui.feedbackEl.className = "feedback-text";
+    try {
+      const payload = {};
+      const rawToken = ui.tokenInput.value.trim();
+      const rawChat = ui.chatInput.value.trim();
+      if (rawToken) {
+        payload.tg_token = rawToken;
+      }
+      if (rawChat) {
+        payload.tg_chat_id = rawChat;
+      }
+      await apiRequest("POST", "/api/telegram/test", payload);
+      ui.feedbackEl.textContent = "Test alert delivered ✓";
+      ui.feedbackEl.className = "feedback-text feedback-ok";
+    } catch (err) {
+      ui.feedbackEl.textContent = err.message;
+      ui.feedbackEl.className = "feedback-text feedback-err";
+    } finally {
+      ui.testBtn.disabled = false;
+      ui.testBtn.textContent = "Send Test Alert";
+    }
+  }
+
   // ================================================================
   // Event Listeners
   // ================================================================
@@ -925,34 +1143,16 @@
     runGuidedScan("onboarding");
   });
 
-  onboardTgTestBtn.addEventListener("click", async function () {
-    onboardTgTestBtn.disabled = true;
-    onboardTgTestBtn.textContent = "Sending…";
-    onboardTgFeedback.textContent = "";
-    onboardTgFeedback.className = "feedback-text";
-    try {
-      const payload = { tg_chat_id: onboardTgChat.value.trim() };
-      const rawToken = onboardTgToken.value.trim();
-      if (rawToken) {
-        payload.tg_token = rawToken;
-      }
-      if (payload.tg_chat_id || payload.tg_token) {
-        const cfg = await apiRequest("POST", "/api/config", payload);
-        applyConfigToForm(cfg);
-      }
-      await apiRequest("POST", "/api/telegram/test", {});
-      onboardTgFeedback.textContent = "Test alert delivered ✓";
-      onboardTgFeedback.className = "feedback-text feedback-ok";
-    } catch (err) {
-      onboardTgFeedback.textContent = err.message;
-      onboardTgFeedback.className = "feedback-text feedback-err";
-    } finally {
-      onboardTgTestBtn.disabled = false;
-      onboardTgTestBtn.textContent = "Send Test Alert";
-    }
+  onboardTgDetectBtn.addEventListener("click", function () {
+    startTelegramDetect("onboarding");
+  });
+
+  onboardTgTestBtn.addEventListener("click", function () {
+    runTelegramTest("onboarding");
   });
 
   onboardSaveContinueBtn.addEventListener("click", async function () {
+    stopTelegramDetect(false);
     onboardSaveContinueBtn.disabled = true;
     try {
       const payload = { tg_chat_id: onboardTgChat.value.trim() };
@@ -976,6 +1176,7 @@
   });
 
   onboardSkipBtn.addEventListener("click", async function () {
+    stopTelegramDetect(true);
     inOnboardingStep2 = false;
     await pollStatus();
     setActiveTab("guard");
@@ -1072,6 +1273,7 @@
   });
 
   saveTgBtn.addEventListener("click", async function () {
+    stopTelegramDetect(false);
     saveTgBtn.disabled = true;
     try {
       const payload = { tg_chat_id: tgChatInput.value.trim() };
@@ -1094,6 +1296,7 @@
     if (!window.confirm("Remove the saved Telegram bot token?")) {
       return;
     }
+    stopTelegramDetect(true);
     try {
       const cfg = await apiRequest("POST", "/api/config", { clear_tg_token: true });
       applyConfigToForm(cfg);
@@ -1104,22 +1307,12 @@
     }
   });
 
-  testTgBtn.addEventListener("click", async function () {
-    testTgBtn.disabled = true;
-    testTgBtn.textContent = "Sending…";
-    tgTestFeedback.textContent = "";
-    tgTestFeedback.className = "feedback-text";
-    try {
-      await apiRequest("POST", "/api/telegram/test", {});
-      tgTestFeedback.textContent = "Test alert delivered ✓";
-      tgTestFeedback.className = "feedback-text feedback-ok";
-    } catch (err) {
-      tgTestFeedback.textContent = err.message;
-      tgTestFeedback.className = "feedback-text feedback-err";
-    } finally {
-      testTgBtn.disabled = false;
-      testTgBtn.textContent = "Send Test Alert";
-    }
+  tgDetectBtn.addEventListener("click", function () {
+    startTelegramDetect("settings");
+  });
+
+  testTgBtn.addEventListener("click", function () {
+    runTelegramTest("settings");
   });
 
   openReenrollBtn.addEventListener("click", openReenrollModal);
@@ -1140,6 +1333,7 @@
     if (!window.confirm("Delete your saved face profile and return to Face Setup?")) {
       return;
     }
+    stopTelegramDetect(true);
     try {
       await apiRequest("DELETE", "/api/enrollment");
       onboardingCameraStarted = false;

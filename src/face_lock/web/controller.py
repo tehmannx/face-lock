@@ -44,7 +44,11 @@ from face_lock.monitor import (
     _default_camera_factory,
     _FrameGrabber,
 )
-from face_lock.notifier import NotificationResult, TelegramNotifier
+from face_lock.notifier import (
+    NotificationResult,
+    TelegramNotifier,
+    discover_telegram_chat,
+)
 from face_lock.recognizer import FaceEngineImportError, FaceRecognizer
 from face_lock.snapshots import SnapshotStore
 from face_lock.state_machine import EngineState, GuardMode
@@ -175,6 +179,7 @@ class FaceLockController:
         locker: ScreenLocker | None = None,
         camera_factory: Callable[[int], Any] | None = None,
         urlopen: Callable[..., Any] | None = None,
+        chat_discoverer: Callable[[str], dict[str, Any]] | None = None,
         clock: Callable[[], float] | None = None,
         on_status_change: Callable[[], None] | None = None,
         annotate_preview: bool = True,
@@ -187,6 +192,7 @@ class FaceLockController:
             _default_camera_factory if camera_factory is None else camera_factory
         )
         self._urlopen = urlopen
+        self._chat_discoverer = chat_discoverer
         self._clock = time.monotonic if clock is None else clock
         self._on_status_change = on_status_change
         self._annotate_preview = annotate_preview
@@ -723,10 +729,58 @@ class FaceLockController:
         self._notify_status_change()
         return self.get_public_config()
 
-    def send_telegram_test(self) -> NotificationResult:
-        """Send a test Telegram alert using saved credentials (redacted result)."""
+    def detect_telegram_chat(self, token_override: str | None = None) -> dict[str, Any]:
+        """Auto-detect the user's Telegram chat ID without saving or leaking the token."""
+        if token_override is not None and not isinstance(token_override, str):
+            raise ConfigError("tg_token must be a string.")
+
+        cleaned_override = token_override.strip() if token_override else ""
+        if cleaned_override:
+            effective_token = cleaned_override
+        else:
+            with self._op_lock:
+                effective_token = self._config.telegram_token.strip()
+
+        if not effective_token:
+            return {
+                "ok": False,
+                "status": "missing_token",
+                "message": "Paste your Bot Token first.",
+            }
+
+        if self._chat_discoverer is not None:
+            return self._chat_discoverer(effective_token)
+        return discover_telegram_chat(effective_token, urlopen=self._urlopen)
+
+    def send_telegram_test(
+        self,
+        *,
+        token_override: str | None = None,
+        chat_id_override: str | None = None,
+    ) -> NotificationResult:
+        """Send a test Telegram alert with optional unsaved overrides (never mutates config)."""
+        if token_override is not None and not isinstance(token_override, str):
+            raise ConfigError("tg_token must be a string.")
+        if chat_id_override is not None and not isinstance(chat_id_override, str):
+            raise ConfigError("tg_chat_id must be a string.")
+
         with self._op_lock:
-            notifier = self._make_notifier()
+            saved_token = self._config.telegram_token.strip()
+            saved_chat_id = self._config.telegram_chat_id.strip()
+
+        effective_token = (
+            token_override.strip() if (token_override and token_override.strip()) else saved_token
+        )
+        effective_chat_id = (
+            chat_id_override.strip()
+            if (chat_id_override and chat_id_override.strip())
+            else saved_chat_id
+        )
+        notifier = TelegramNotifier(
+            token=effective_token,
+            chat_id=effective_chat_id,
+            urlopen=self._urlopen,
+        )
         result = notifier.send_test_alert()
         if result.sent:
             self._record_event("telegram_test", "Telegram test alert sent successfully.")

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from face_lock.config import ENV_TG_CHAT_ID, ENV_TG_TOKEN
 from face_lock.lockers import LockResult
 from face_lock.recognizer import AnalysisResult, FaceDetection
 from face_lock.storage import load_encodings
@@ -182,14 +183,30 @@ def _raw_request(
 
 
 @pytest.fixture()
-def web_env(tmp_path: Path):
+def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
     _FakeCamera.active_opens = 0
     _FakeCamera.max_concurrent_opens = 0
     recognizer = _FakeRecognizer()
-    tg_requests: list[str] = []
+    tg_requests: list[tuple[str, bytes]] = []
 
     def fake_urlopen(req: Any, timeout: float = 15.0) -> _FakeHTTPResp:
-        tg_requests.append(req.full_url)
+        body_bytes = req.data if isinstance(req.data, (bytes, bytearray)) else b""
+        tg_requests.append((req.full_url, bytes(body_bytes)))
+        if req.full_url.endswith("/getMe"):
+            return _FakeHTTPResp(
+                status=200,
+                body=b'{"ok": true, "result": {"username": "FaceLockTestBot"}}',
+            )
+        if "/getUpdates?" in req.full_url:
+            return _FakeHTTPResp(
+                status=200,
+                body=(
+                    b'{"ok": true, "result": [{"update_id": 1, "message": '
+                    b'{"chat": {"id": 777123, "type": "private", "first_name": "Tom"}}}]}'
+                ),
+            )
         return _FakeHTTPResp(status=200, body=b'{"ok": true}')
 
     controller = FaceLockController(
@@ -872,3 +889,128 @@ def test_mutating_routes_enforce_session_cookie_alongside_csrf(
         port, "POST", "/api/disarm", headers=_auth_headers(web_env), body=b"{}"
     )
     assert st == 200
+
+
+def test_telegram_detect_and_live_test_overrides(web_env: dict[str, Any]) -> None:
+    """POST /api/telegram/detect and /api/telegram/test overrides & saved fallbacks."""
+    port = web_env["port"]
+    explicit_token = "111222333:AAH_ExplicitTestToken_ABC123"
+    saved_token = "999888777:AAH_SavedConfigToken_XYZ789"
+    tg_requests: list[tuple[str, bytes]] = web_env["tg_requests"]
+
+    # 1. Detect enforces CSRF + session cookie (missing cookie -> 403 + Connection: close).
+    no_cookie = _auth_headers(web_env)
+    del no_cookie["Cookie"]
+    st, hdrs, _ = _raw_request(
+        port, "POST", "/api/telegram/detect", headers=no_cookie, body=b"{}"
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 2. Detect with neither typed nor saved token -> missing_token.
+    st, _, body = _raw_request(
+        port, "POST", "/api/telegram/detect", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+    assert json.loads(body)["status"] == "missing_token"
+    assert tg_requests == []
+
+    # 3. Detect with explicit token -> finds chat_id without saving token or leaking it.
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/telegram/detect",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"tg_token": explicit_token}).encode(),
+    )
+    assert st == 200
+    detected = json.loads(body)
+    assert detected == {
+        "ok": True,
+        "status": "found",
+        "bot_username": "FaceLockTestBot",
+        "chat_id": "777123",
+        "chat_label": "Tom",
+    }
+    assert explicit_token not in body.decode("utf-8")
+
+    # 4. POST /api/telegram/test with unsaved overrides works immediately WITHOUT mutating config.
+    tg_requests.clear()
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/telegram/test",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"tg_token": explicit_token, "tg_chat_id": "777123"}).encode(),
+    )
+    assert st == 200
+    assert json.loads(body)["sent"] is True
+    assert len(tg_requests) == 1
+    assert f"/bot{explicit_token}/sendMessage" in tg_requests[0][0]
+    assert b"chat_id=777123" in tg_requests[0][1]
+
+    # Confirm config.json was NOT mutated by live test override.
+    st, _, cfg_body = _raw_request(
+        port, "GET", "/api/config", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    assert json.loads(cfg_body)["tg_token_set"] is False
+    assert json.loads(cfg_body)["tg_chat_id"] == ""
+
+    # 5. Save ONLY the bot token (no chat_id yet), then detect using saved-token fallback!
+    st, _, _ = _raw_request(
+        port,
+        "POST",
+        "/api/config",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"tg_token": saved_token}).encode(),
+    )
+    assert st == 200
+
+    tg_requests.clear()
+    st, _, body = _raw_request(
+        port, "POST", "/api/telegram/detect", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+    assert json.loads(body)["status"] == "found"
+    assert any(f"/bot{saved_token}/getMe" in url for url, _ in tg_requests)
+    assert saved_token not in body.decode("utf-8")
+
+    # 6. POST /api/telegram/test with saved token + freshly typed chat_id (before Save!).
+    tg_requests.clear()
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/telegram/test",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"tg_chat_id": "777123"}).encode(),
+    )
+    assert st == 200
+    assert json.loads(body)["sent"] is True
+    assert len(tg_requests) == 1
+    assert f"/bot{saved_token}/sendMessage" in tg_requests[0][0]
+    assert b"chat_id=777123" in tg_requests[0][1]
+
+    # 7. Save chat_id too, then verify empty-body / {} compatibility on POST /api/telegram/test.
+    st, _, _ = _raw_request(
+        port,
+        "POST",
+        "/api/config",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"tg_chat_id": "777123"}).encode(),
+    )
+    assert st == 200
+
+    tg_requests.clear()
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/telegram/test",
+        headers=_auth_headers(web_env, json_ct=False),
+        body=b"",
+    )
+    assert st == 200
+    assert json.loads(body)["sent"] is True
+    assert len(tg_requests) == 1
+    assert f"/bot{saved_token}/sendMessage" in tg_requests[0][0]
+    assert b"chat_id=777123" in tg_requests[0][1]

@@ -411,10 +411,45 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, updated)
                 return
 
-            if path == "/api/telegram/test":
-                if self._read_json_body(required=False) is None:
+            if path == "/api/telegram/detect":
+                body = self._read_json_body(required=False)
+                if body is None:
                     return
-                res = self.server.controller.send_telegram_test()
+                raw_token = body.get("tg_token", body.get("telegram_token"))
+                if raw_token is not None and not isinstance(raw_token, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Field 'tg_token' must be a string."},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.server.controller.detect_telegram_chat(raw_token),
+                )
+                return
+
+            if path == "/api/telegram/test":
+                body = self._read_json_body(required=False)
+                if body is None:
+                    return
+                raw_token = body.get("tg_token", body.get("telegram_token"))
+                raw_chat_id = body.get("tg_chat_id", body.get("telegram_chat_id"))
+                if raw_token is not None and not isinstance(raw_token, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Field 'tg_token' must be a string."},
+                    )
+                    return
+                if raw_chat_id is not None and not isinstance(raw_chat_id, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Field 'tg_chat_id' must be a string."},
+                    )
+                    return
+                res = self.server.controller.send_telegram_test(
+                    token_override=raw_token,
+                    chat_id_override=raw_chat_id,
+                )
                 status = HTTPStatus.OK if res.sent else HTTPStatus.BAD_GATEWAY
                 self._send_json(status, {"sent": res.sent, "error": res.error})
                 return

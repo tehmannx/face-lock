@@ -10,7 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from face_lock.notifier import TelegramNotifier, redact_token
+from face_lock.notifier import (
+    TelegramNotifier,
+    discover_telegram_chat,
+    is_valid_telegram_token,
+    redact_token,
+)
 
 SECRET_TOKEN = "987654321:AAH_SuperSecretBotToken_XYZ123"
 
@@ -193,3 +198,200 @@ def test_response_read_capped_at_64kib_and_http_error_closed() -> None:
     res = notifier_err.send_test_alert()
     assert res.sent is False
     assert closed_flag is True
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "",
+        "not-a-token",
+        "12345:short",
+        "abc:AAH_SuperSecretBotToken_XYZ123",
+        f"{SECRET_TOKEN}/sendMessage",
+        f"{SECRET_TOKEN}?foo=bar",
+        f"{SECRET_TOKEN}#frag",
+        f"{SECRET_TOKEN} extra",
+    ],
+)
+def test_discover_telegram_chat_rejects_invalid_token_without_http_call(bad_token: str) -> None:
+    assert is_valid_telegram_token(bad_token) is False
+    called = False
+
+    def fail_urlopen(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("HTTP must never be called for malformed token")
+
+    res = discover_telegram_chat(bad_token, urlopen=fail_urlopen)
+    assert res["ok"] is False
+    assert res["status"] == "invalid_token"
+    assert called is False
+
+
+def test_discover_telegram_chat_401_closes_http_error_and_redacts_token() -> None:
+    closed = False
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
+
+    def raise_401(req, timeout=8.0):
+        raise _TrackedHTTPError(
+            url=f"https://api.telegram.org/bot{SECRET_TOKEN}/getMe",
+            code=401,
+            msg=f"Unauthorized {SECRET_TOKEN}",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(b'{"ok":false,"error_code":401}'),
+        )
+
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=raise_401)
+    assert res["ok"] is False
+    assert res["status"] == "invalid_token"
+    assert closed is True
+    assert SECRET_TOKEN not in str(res)
+
+
+def test_discover_telegram_chat_found_prefers_most_recent_private_message_and_caps_read() -> None:
+    responses: list[_FakeResponse] = [
+        _FakeResponse(
+            200,
+            b'{"ok": true, "result": {"id": 99, "is_bot": true, "username": "FaceLockGuardBot"}}',
+        ),
+        _FakeResponse(
+            200,
+            (
+                b'{"ok": true, "result": ['
+                b'{"update_id": 1, "message": {"chat": {"id": 111, "type": "private", '
+                b'"first_name": "Older"}}},'
+                b'{"update_id": 2, "message": {"chat": {"id": 222, "type": "private", '
+                b'"first_name": "Thomas"}}},'
+                b'{"update_id": 3, "message": {"chat": {"id": -555, "type": "group", '
+                b'"title": "Team Group"}}}'
+                b"]}"
+            ),
+        ),
+    ]
+    idx = 0
+
+    def fake_urlopen(req, timeout=8.0):
+        nonlocal idx
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=fake_urlopen)
+    assert res == {
+        "ok": True,
+        "status": "found",
+        "bot_username": "FaceLockGuardBot",
+        "chat_id": "222",
+        "chat_label": "Thomas",
+    }
+    assert responses[0].read_sizes == [65_536]
+    assert responses[1].read_sizes == [65_536]
+
+
+def test_discover_telegram_chat_falls_back_to_my_chat_member() -> None:
+    responses = [
+        _FakeResponse(
+            200,
+            b'{"ok": true, "result": {"username": "My_Guard_Bot"}}',
+        ),
+        _FakeResponse(
+            200,
+            (
+                b'{"ok": true, "result": ['
+                b'{"update_id": 10, "my_chat_member": {"chat": {"id": 777888, "type": "private", '
+                b'"username": "alice_dev"}}}'
+                b"]}"
+            ),
+        ),
+    ]
+    it = iter(responses)
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=lambda req, timeout=8.0: next(it))
+    assert res == {
+        "ok": True,
+        "status": "found",
+        "bot_username": "My_Guard_Bot",
+        "chat_id": "777888",
+        "chat_label": "@alice_dev",
+    }
+
+
+def test_discover_telegram_chat_waiting_for_message_and_sanitizes_bad_username() -> None:
+    responses = [
+        _FakeResponse(
+            200,
+            b'{"ok": true, "result": {"username": "FaceLock_Bot"}}',
+        ),
+        _FakeResponse(200, b'{"ok": true, "result": []}'),
+    ]
+    it = iter(responses)
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=lambda req, timeout=8.0: next(it))
+    assert res["ok"] is True
+    assert res["status"] == "waiting_for_message"
+    assert res["bot_username"] == "FaceLock_Bot"
+    assert "Start" in res["message"]
+
+    # Invalid username with URL-injection characters must be stripped to "".
+    bad_responses = [
+        _FakeResponse(200, b'{"ok": true, "result": {"username": "evil/../../x"}}'),
+        _FakeResponse(200, b'{"ok": true, "result": []}'),
+    ]
+    it2 = iter(bad_responses)
+    res2 = discover_telegram_chat(SECRET_TOKEN, urlopen=lambda req, timeout=8.0: next(it2))
+    assert res2["status"] == "waiting_for_message"
+    assert res2["bot_username"] == ""
+
+
+def test_discover_telegram_chat_409_webhook_conflict() -> None:
+    closed = False
+
+    class _Tracked409(urllib.error.HTTPError):
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
+
+    call_num = 0
+
+    def fake_urlopen(req, timeout=8.0):
+        nonlocal call_num
+        call_num += 1
+        if call_num == 1:
+            return _FakeResponse(200, b'{"ok": true, "result": {"username": "WebhookBot"}}')
+        raise _Tracked409(
+            url=req.full_url,
+            code=409,
+            msg="Conflict",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(b'{"ok":false,"error_code":409}'),
+        )
+
+    res = discover_telegram_chat(SECRET_TOKEN, urlopen=fake_urlopen)
+    assert res["ok"] is False
+    assert res["status"] == "webhook_conflict"
+    assert res["bot_username"] == "WebhookBot"
+    assert closed is True
+    assert SECRET_TOKEN not in str(res)
+
+
+def test_discover_telegram_chat_network_error_redacts_token(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def raise_net_err(req, timeout=8.0):
+        raise urllib.error.URLError(
+            f"Timeout reaching https://api.telegram.org/bot{SECRET_TOKEN}/getMe"
+        )
+
+    with caplog.at_level(logging.WARNING):
+        res = discover_telegram_chat(SECRET_TOKEN, urlopen=raise_net_err)
+
+    assert res["ok"] is False
+    assert res["status"] == "error"
+    assert SECRET_TOKEN not in res["message"]
+    assert "987654321" not in res["message"]
+    assert "bot[REDACTED]" in res["message"]
+    assert all(SECRET_TOKEN not in rec.getMessage() for rec in caplog.records)
