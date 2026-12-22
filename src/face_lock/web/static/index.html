@@ -117,28 +117,34 @@
       <div class="setup-tg-box">
         <ol class="tg-steps-list">
           <li data-i18n="tg.guide_step1">Message @BotFather → /newbot, copy your Bot Token, and paste it below.</li>
-          <li data-i18n="tg.guide_step2">Click Auto-Detect Chat ID, tap Start in your bot, and FaceLock fills it automatically.</li>
+          <li data-i18n="tg.guide_step2">Click Auto-Detect Chat ID and tap Start in your bot to connect automatically.</li>
         </ol>
         <div class="field">
           <label for="onboard-tg-token" data-i18n="tg.bot_token_label">Bot Token</label>
           <input id="onboard-tg-token" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef..." data-i18n-placeholder="tg.bot_token_placeholder">
         </div>
-        <div class="field">
-          <label for="onboard-tg-chat" data-i18n="tg.chat_id_label">Chat ID</label>
-          <div class="input-with-btn">
-            <input id="onboard-tg-chat" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789" data-i18n-placeholder="tg.chat_id_placeholder">
-            <button id="onboard-tg-detect-btn" class="btn btn-secondary btn-sm btn-nowrap" type="button" data-i18n="tg.detect_btn">Auto-Detect Chat ID</button>
+        <div class="tg-connect-area">
+          <button id="onboard-tg-detect-btn" class="btn btn-secondary btn-full" type="button" disabled data-i18n="tg.detect_btn">Auto-Detect Chat ID</button>
+          <div id="onboard-tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
+          <div id="onboard-tg-connected" class="tg-connected-pill hidden" role="status" aria-live="polite"></div>
+          <div class="tg-manual-disclosure">
+            <button id="onboard-tg-manual-toggle" class="btn-link" type="button" aria-expanded="false" aria-controls="onboard-tg-manual-panel" data-i18n="tg.manual_toggle_show">Or enter Chat ID manually</button>
+            <div id="onboard-tg-manual-panel" class="tg-manual-panel hidden">
+              <div class="field">
+                <label for="onboard-tg-chat" data-i18n="tg.chat_id_label">Chat ID</label>
+                <input id="onboard-tg-chat" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789" data-i18n-placeholder="tg.chat_id_placeholder">
+              </div>
+            </div>
           </div>
         </div>
-        <div id="onboard-tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
-        <div class="btn-row">
-          <button id="onboard-tg-test-btn" class="btn btn-secondary btn-sm" type="button" data-i18n="tg.send_test">Send Test Alert</button>
+        <div id="onboard-tg-test-row" class="btn-row hidden">
+          <button id="onboard-tg-test-btn" class="btn btn-secondary btn-sm" type="button" disabled data-i18n="tg.send_test">Send Test Alert</button>
           <span id="onboard-tg-feedback" class="feedback-text" aria-live="polite"></span>
         </div>
       </div>
 
       <div class="setup-actions">
-        <button id="onboard-save-continue-btn" class="btn btn-primary btn-cta" type="button" data-i18n="onboarding.save_continue">
+        <button id="onboard-save-continue-btn" class="btn btn-secondary btn-cta" type="button" disabled data-i18n="onboarding.save_continue">
           Save &amp; Open Dashboard
         </button>
         <button id="onboard-skip-btn" class="btn btn-ghost btn-skip" type="button" data-i18n="onboarding.skip">
@@ -355,33 +361,34 @@
             </div>
 
             <div class="step-box">
-              <p class="step-title" data-i18n="tg.step1_title">Step 1 · Bot Token &amp; Chat ID</p>
               <ol class="tg-steps-list">
                 <li data-i18n="tg.guide_step1">Message @BotFather → /newbot, copy your Bot Token, and paste it below.</li>
-                <li data-i18n="tg.guide_step2">Click Auto-Detect Chat ID, tap Start in your bot, and FaceLock fills it automatically.</li>
+                <li data-i18n="tg.guide_step2">Click Auto-Detect Chat ID and tap Start in your bot to connect automatically.</li>
               </ol>
               <div class="field">
                 <label for="tg-token-input" data-i18n="tg.bot_token_label">Bot Token</label>
                 <input id="tg-token-input" class="input" type="password" autocomplete="off" placeholder="123456789:ABCdef..." data-i18n-placeholder="tg.bot_token_placeholder">
               </div>
-              <div class="field">
-                <label for="tg-chat-input" data-i18n="tg.chat_id_label">Chat ID</label>
-                <div class="input-with-btn">
-                  <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789" data-i18n-placeholder="tg.chat_id_placeholder">
-                  <button id="tg-detect-btn" class="btn btn-secondary btn-sm btn-nowrap" type="button" data-i18n="tg.detect_btn">Auto-Detect Chat ID</button>
+              <div class="tg-connect-area">
+                <button id="tg-detect-btn" class="btn btn-secondary btn-full" type="button" disabled data-i18n="tg.detect_btn">Auto-Detect Chat ID</button>
+                <div id="tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
+                <div id="tg-connected" class="tg-connected-pill hidden" role="status" aria-live="polite"></div>
+                <div class="tg-manual-disclosure">
+                  <button id="tg-manual-toggle" class="btn-link" type="button" aria-expanded="false" aria-controls="tg-manual-panel" data-i18n="tg.manual_toggle_show">Or enter Chat ID manually</button>
+                  <div id="tg-manual-panel" class="tg-manual-panel hidden">
+                    <div class="field">
+                      <label for="tg-chat-input" data-i18n="tg.chat_id_label">Chat ID</label>
+                      <input id="tg-chat-input" class="input tabular" type="text" autocomplete="off" placeholder="e.g. 123456789" data-i18n-placeholder="tg.chat_id_placeholder">
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div id="tg-detect-box" class="detect-box hidden" aria-live="polite"></div>
-              <div class="btn-row">
-                <button id="save-tg-btn" class="btn btn-secondary" type="button" data-i18n="tg.save_creds">Save Credentials</button>
-                <button id="clear-tg-btn" class="btn btn-ghost hidden" type="button" data-i18n="tg.clear_token">Clear Token</button>
-              </div>
-            </div>
-
-            <div class="step-box">
-              <p class="step-title" data-i18n="tg.step2_title">Step 2 · Verify Delivery</p>
-              <div class="btn-row">
-                <button id="test-tg-btn" class="btn btn-primary" type="button" data-i18n="tg.send_test">Send Test Alert</button>
+              <div class="tg-settings-actions">
+                <div class="btn-row">
+                  <button id="save-tg-btn" class="btn btn-secondary" type="button" data-i18n="tg.save_creds">Save Credentials</button>
+                  <button id="clear-tg-btn" class="btn btn-ghost hidden" type="button" data-i18n="tg.clear_token">Clear Token</button>
+                  <button id="test-tg-btn" class="btn btn-secondary" type="button" disabled data-i18n="tg.send_test">Send Test Alert</button>
+                </div>
                 <span id="tg-test-feedback" class="feedback-text" aria-live="polite"></span>
               </div>
             </div>

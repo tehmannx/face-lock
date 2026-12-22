@@ -675,6 +675,33 @@ code {
   font-size: 12px;
 }
 
+.btn-full {
+  width: 100%;
+  padding: 10px 16px;
+  font-size: 14px;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  padding: 2px 0;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  align-self: flex-start;
+  transition: color 0.15s ease;
+}
+
+.btn-link:hover,
+.btn-link:focus-visible {
+  color: var(--text);
+  outline: none;
+}
+
 .btn-primary {
   background: var(--emerald);
   border-color: var(--emerald);
@@ -1095,23 +1122,11 @@ code {
 .step-box {
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 13px;
+  padding: 14px;
   background: #0d131f;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-}
-
-.step-title {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.step-help {
-  margin: 0;
-  font-size: 12px;
-  color: var(--text-muted);
+  gap: 12px;
 }
 
 .tg-steps-list {
@@ -1128,20 +1143,42 @@ code {
   color: var(--text);
 }
 
-.input-with-btn {
+.tg-connect-area {
   display: flex;
-  align-items: stretch;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tg-connected-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: var(--emerald-bg);
+  color: #6ee7b7;
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.tg-manual-disclosure {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-.input-with-btn .input {
-  flex: 1;
-  min-width: 0;
+.tg-manual-panel {
+  padding-top: 2px;
 }
 
-.btn-nowrap {
-  white-space: nowrap;
-  flex-shrink: 0;
+.tg-settings-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(36, 48, 69, 0.7);
 }
 
 .detect-box {
@@ -1154,6 +1191,28 @@ code {
   background: var(--surface-2);
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.detect-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.detect-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(186, 230, 253, 0.25);
+  border-top-color: #38bdf8;
+  flex-shrink: 0;
+  animation: tgSpin 0.8s linear infinite;
+}
+
+@keyframes tgSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .detect-waiting {

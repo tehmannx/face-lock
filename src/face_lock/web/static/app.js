@@ -34,11 +34,16 @@
   let captureInFlight = false;
   let toastTimer = null;
 
-  // Telegram Auto-Detect polling state
+  // Telegram Auto-Detect & progressive disclosure state
   let tgDetectTimer = null;
   let tgDetectInFlight = false;
   let tgDetectSessionId = 0;
   let tgDetectActiveContext = null;
+  let tgDetectPhase = "idle";
+  let tgDetectWaitingOpts = null;
+  const tgTestInFlight = { onboarding: false, settings: false };
+  const tgManualOpen = { onboarding: false, settings: false };
+  let tgDetectedMeta = { chatId: "", chatLabel: "" };
 
   // Onboarding & Scan state
   let inOnboardingStep2 = false;
@@ -88,6 +93,10 @@
   const onboardTgChat = document.getElementById("onboard-tg-chat");
   const onboardTgDetectBtn = document.getElementById("onboard-tg-detect-btn");
   const onboardTgDetectBox = document.getElementById("onboard-tg-detect-box");
+  const onboardTgConnected = document.getElementById("onboard-tg-connected");
+  const onboardTgManualToggle = document.getElementById("onboard-tg-manual-toggle");
+  const onboardTgManualPanel = document.getElementById("onboard-tg-manual-panel");
+  const onboardTgTestRow = document.getElementById("onboard-tg-test-row");
   const onboardTgTestBtn = document.getElementById("onboard-tg-test-btn");
   const onboardTgFeedback = document.getElementById("onboard-tg-feedback");
   const onboardSaveContinueBtn = document.getElementById("onboard-save-continue-btn");
@@ -136,6 +145,9 @@
   const tgChatInput = document.getElementById("tg-chat-input");
   const tgDetectBtn = document.getElementById("tg-detect-btn");
   const tgDetectBox = document.getElementById("tg-detect-box");
+  const tgConnected = document.getElementById("tg-connected");
+  const tgManualToggle = document.getElementById("tg-manual-toggle");
+  const tgManualPanel = document.getElementById("tg-manual-panel");
   const saveTgBtn = document.getElementById("save-tg-btn");
   const clearTgBtn = document.getElementById("clear-tg-btn");
   const testTgBtn = document.getElementById("test-tg-btn");
@@ -251,11 +263,15 @@
       const mode = reenrollModalOpen ? "modal" : "onboarding";
       setPoseHeadline(getScanUI(mode), activeScanPose);
     }
-    if (inOnboardingStep2) {
-      onboardSaveContinueBtn.textContent =
-        currentConfig && currentConfig.tg_configured
-          ? t("onboarding.continue_dashboard")
-          : t("onboarding.save_continue");
+    syncTelegramUI("onboarding");
+    syncTelegramUI("settings");
+    if (tgDetectActiveContext) {
+      const activeUi = getTelegramUI(tgDetectActiveContext);
+      if (tgDetectPhase === "checking") {
+        renderTelegramDetectBox(activeUi, "checking", {});
+      } else if (tgDetectPhase === "waiting") {
+        renderTelegramDetectBox(activeUi, "waiting", tgDetectWaitingOpts || {});
+      }
     }
   }
 
@@ -589,14 +605,15 @@
       ensureOnboardingCameraStarted();
     } else {
       inOnboardingStep2 = true;
+      tgManualOpen.onboarding = false;
+      clearTelegramDetectBox(onboardTgDetectBox);
+      onboardTgFeedback.textContent = "";
+      onboardTgFeedback.className = "feedback-text";
       stepPill1.className = "step-pill done";
       stepPill2.className = "step-pill active";
       onboardStep1.classList.add("hidden");
       onboardStep2.classList.remove("hidden");
-      onboardSaveContinueBtn.textContent =
-        currentConfig && currentConfig.tg_configured
-          ? t("onboarding.continue_dashboard")
-          : t("onboarding.save_continue");
+      syncTelegramUI("onboarding");
     }
   }
 
@@ -757,7 +774,12 @@
     tgTokenInput.value = "";
     onboardTgChat.value = cfg.tg_chat_id || "";
     onboardTgToken.value = "";
+    if (tgDetectedMeta.chatId && tgDetectedMeta.chatId !== (cfg.tg_chat_id || "")) {
+      tgDetectedMeta = { chatId: "", chatLabel: "" };
+    }
     applyConfigPlaceholders(cfg);
+    syncTelegramUI("onboarding");
+    syncTelegramUI("settings");
   }
 
   function formatSnapshotStamp(filename) {
@@ -1083,27 +1105,39 @@
   }
 
   // ================================================================
-  // Telegram Auto-Detect & Live Test Helpers
+  // Telegram Progressive Disclosure, Auto-Detect & Live Test Helpers
   // ================================================================
 
   function getTelegramUI(context) {
     if (context === "onboarding") {
       return {
+        context: "onboarding",
         tokenInput: onboardTgToken,
         chatInput: onboardTgChat,
         detectBtn: onboardTgDetectBtn,
         detectBox: onboardTgDetectBox,
+        connectedEl: onboardTgConnected,
+        manualToggleBtn: onboardTgManualToggle,
+        manualPanel: onboardTgManualPanel,
+        testRow: onboardTgTestRow,
         testBtn: onboardTgTestBtn,
         feedbackEl: onboardTgFeedback,
+        saveBtn: onboardSaveContinueBtn,
       };
     }
     return {
+      context: "settings",
       tokenInput: tgTokenInput,
       chatInput: tgChatInput,
       detectBtn: tgDetectBtn,
       detectBox: tgDetectBox,
+      connectedEl: tgConnected,
+      manualToggleBtn: tgManualToggle,
+      manualPanel: tgManualPanel,
+      testRow: null,
       testBtn: testTgBtn,
       feedbackEl: tgTestFeedback,
+      saveBtn: saveTgBtn,
     };
   }
 
@@ -1115,6 +1149,100 @@
     boxEl.className = "detect-box hidden";
   }
 
+  function syncTelegramUI(context) {
+    const ui = getTelegramUI(context);
+    const rawToken = ui.tokenInput.value.trim();
+    const rawChat = ui.chatInput.value.trim();
+    const savedTokenSet = Boolean(currentConfig && currentConfig.tg_token_set);
+    const savedChatId = (currentConfig && currentConfig.tg_chat_id) || "";
+    const hasToken = Boolean(rawToken || savedTokenSet);
+    const hasChat = Boolean(rawChat);
+    const isDetecting = tgDetectActiveContext === context;
+    const isTesting = Boolean(tgTestInFlight[context]);
+    const isManualOpen = Boolean(tgManualOpen[context]);
+
+    // 1. Prominent full-width Auto-Detect Chat ID button
+    if (isDetecting) {
+      ui.detectBtn.disabled = true;
+      ui.detectBtn.className = "btn btn-secondary btn-full";
+      ui.detectBtn.textContent =
+        tgDetectPhase === "waiting" ? t("tg.detect_waiting_btn") : t("tg.detect_checking");
+    } else if (!hasToken) {
+      ui.detectBtn.disabled = true;
+      ui.detectBtn.className = "btn btn-secondary btn-full";
+      ui.detectBtn.textContent = t("tg.detect_btn");
+    } else if (!hasChat) {
+      ui.detectBtn.disabled = false;
+      ui.detectBtn.className = "btn btn-primary btn-full";
+      ui.detectBtn.textContent = t("tg.detect_btn");
+    } else {
+      ui.detectBtn.disabled = false;
+      ui.detectBtn.className = "btn btn-secondary btn-full";
+      ui.detectBtn.textContent = t("tg.redetect_btn");
+    }
+
+    // 2. Green connected summary pill/card
+    const showConnected =
+      !isDetecting && (context === "onboarding" ? hasToken && hasChat : hasChat);
+    if (showConnected) {
+      const label = tgDetectedMeta.chatId === rawChat ? tgDetectedMeta.chatLabel : "";
+      ui.connectedEl.textContent = label
+        ? t("tg.chat_connected_label", { chat_id: rawChat, label: label })
+        : t("tg.chat_connected", { chat_id: rawChat });
+      ui.connectedEl.classList.remove("hidden");
+    } else {
+      ui.connectedEl.textContent = "";
+      ui.connectedEl.classList.add("hidden");
+    }
+
+    // 3. Collapsible manual Chat ID disclosure
+    ui.manualPanel.classList.toggle("hidden", !isManualOpen);
+    ui.manualToggleBtn.setAttribute("aria-expanded", isManualOpen ? "true" : "false");
+    if (isManualOpen) {
+      ui.manualToggleBtn.textContent = t("tg.manual_toggle_hide");
+    } else if (hasChat) {
+      ui.manualToggleBtn.textContent = t("tg.manual_toggle_edit");
+    } else {
+      ui.manualToggleBtn.textContent = t("tg.manual_toggle_show");
+    }
+
+    // 4. Context-specific primary CTA & Send Test Alert
+    if (context === "onboarding") {
+      const ready = hasToken && hasChat && !isDetecting;
+      if (ui.testRow) {
+        ui.testRow.classList.toggle("hidden", !ready);
+      }
+      ui.testBtn.disabled = !ready || isTesting;
+      ui.testBtn.textContent = isTesting ? t("tg.sending") : t("tg.send_test");
+
+      ui.saveBtn.disabled = !ready;
+      ui.saveBtn.className = ready ? "btn btn-primary btn-cta" : "btn btn-secondary btn-cta";
+      const unchangedSaved = Boolean(
+        currentConfig && currentConfig.tg_configured && !rawToken && rawChat === savedChatId
+      );
+      ui.saveBtn.textContent = unchangedSaved
+        ? t("onboarding.continue_dashboard")
+        : t("onboarding.save_continue");
+    } else {
+      const canTest = hasToken && hasChat && !isDetecting;
+      const isDirty = Boolean(rawToken) || rawChat !== savedChatId;
+
+      ui.testBtn.disabled = !canTest || isTesting;
+      ui.testBtn.textContent = isTesting ? t("tg.sending") : t("tg.send_test");
+
+      if (canTest && isDirty) {
+        ui.saveBtn.className = "btn btn-primary";
+        ui.testBtn.className = "btn btn-secondary";
+      } else if (canTest && !isDirty) {
+        ui.saveBtn.className = "btn btn-secondary";
+        ui.testBtn.className = "btn btn-primary";
+      } else {
+        ui.saveBtn.className = "btn btn-secondary";
+        ui.testBtn.className = "btn btn-secondary";
+      }
+    }
+  }
+
   function stopTelegramDetect(clearBox) {
     tgDetectSessionId += 1;
     if (tgDetectTimer) {
@@ -1123,34 +1251,52 @@
     }
     const prevContext = tgDetectActiveContext;
     tgDetectActiveContext = null;
+    tgDetectPhase = "idle";
+    tgDetectWaitingOpts = null;
     tgDetectInFlight = false;
     ["onboarding", "settings"].forEach(function (ctx) {
       const ui = getTelegramUI(ctx);
-      if (ui.detectBtn) {
-        ui.detectBtn.disabled = false;
-        ui.detectBtn.textContent = t("tg.detect_btn");
-      }
       if (clearBox && (prevContext === null || prevContext === ctx)) {
         clearTelegramDetectBox(ui.detectBox);
       }
+      syncTelegramUI(ctx);
     });
   }
 
   function renderTelegramDetectBox(ui, kind, opts) {
     const box = ui.detectBox;
     box.textContent = "";
-    if (kind === "waiting") {
+    if (kind === "checking" || kind === "waiting") {
       box.className = "detect-box detect-waiting";
+
+      const statusRow = document.createElement("div");
+      statusRow.className = "detect-status-row";
+
+      const spinner = document.createElement("span");
+      spinner.className = "detect-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      statusRow.appendChild(spinner);
+
       const msg = document.createElement("span");
-      msg.textContent =
-        opts && opts.botUsername
-          ? t("tg.detect_waiting_msg")
-          : (opts && opts.message) || t("tg.waiting_for_message");
-      box.appendChild(msg);
+      if (kind === "checking") {
+        msg.textContent = t("tg.detect_checking");
+      } else {
+        msg.textContent =
+          opts && opts.botUsername
+            ? t("tg.detect_waiting_msg")
+            : (opts && opts.message) || t("tg.waiting_for_message");
+      }
+      statusRow.appendChild(msg);
+      box.appendChild(statusRow);
 
       const actions = document.createElement("div");
       actions.className = "detect-actions";
-      if (opts && opts.botUsername && TG_BOT_USERNAME_RE.test(opts.botUsername)) {
+      if (
+        kind === "waiting" &&
+        opts &&
+        opts.botUsername &&
+        TG_BOT_USERNAME_RE.test(opts.botUsername)
+      ) {
         const link = document.createElement("a");
         link.className = "btn btn-primary btn-sm detect-open-link";
         link.href = "https://t.me/" + opts.botUsername;
@@ -1171,15 +1317,6 @@
       return;
     }
 
-    if (kind === "found") {
-      box.className = "detect-box detect-ok";
-      box.textContent =
-        opts && opts.chatLabel
-          ? t("tg.detect_found_label", { label: opts.chatLabel })
-          : t("tg.detect_found");
-      return;
-    }
-
     box.className = "detect-box " + (kind === "warn" ? "detect-warn" : "detect-err");
     box.textContent = (opts && opts.message) || t("tg.detect_failed");
   }
@@ -1190,10 +1327,12 @@
     const mySession = tgDetectSessionId;
     const deadline = Date.now() + TG_DETECT_TIMEOUT_MS;
     tgDetectActiveContext = context;
-    ui.detectBtn.disabled = true;
-    ui.detectBtn.textContent = t("tg.detect_checking");
+    tgDetectPhase = "checking";
+    tgDetectWaitingOpts = null;
     ui.feedbackEl.textContent = "";
     ui.feedbackEl.className = "feedback-text";
+    syncTelegramUI(context);
+    renderTelegramDetectBox(ui, "checking", {});
 
     async function pollOnce() {
       if (mySession !== tgDetectSessionId || tgDetectInFlight) {
@@ -1225,20 +1364,23 @@
       }
 
       if (res.status === "found" && res.chat_id) {
-        onboardTgChat.value = String(res.chat_id);
-        tgChatInput.value = String(res.chat_id);
-        stopTelegramDetect(false);
-        renderTelegramDetectBox(ui, "found", { chatLabel: res.chat_label || "" });
-        ui.testBtn.disabled = false;
+        const foundId = String(res.chat_id);
+        tgDetectedMeta = { chatId: foundId, chatLabel: res.chat_label || "" };
+        onboardTgChat.value = foundId;
+        tgChatInput.value = foundId;
+        tgManualOpen[context] = false;
+        stopTelegramDetect(true);
         return;
       }
 
       if (res.status === "waiting_for_message") {
-        ui.detectBtn.textContent = t("tg.detect_waiting_btn");
-        renderTelegramDetectBox(ui, "waiting", {
+        tgDetectPhase = "waiting";
+        tgDetectWaitingOpts = {
           botUsername: res.bot_username || "",
           message: res.message || "",
-        });
+        };
+        syncTelegramUI(context);
+        renderTelegramDetectBox(ui, "waiting", tgDetectWaitingOpts);
         if (Date.now() >= deadline) {
           stopTelegramDetect(false);
           renderTelegramDetectBox(ui, "warn", {
@@ -1263,10 +1405,10 @@
 
   async function runTelegramTest(context) {
     const ui = getTelegramUI(context);
-    ui.testBtn.disabled = true;
-    ui.testBtn.textContent = t("tg.sending");
+    tgTestInFlight[context] = true;
     ui.feedbackEl.textContent = "";
     ui.feedbackEl.className = "feedback-text";
+    syncTelegramUI(context);
     try {
       const payload = {};
       const rawToken = ui.tokenInput.value.trim();
@@ -1284,9 +1426,41 @@
       ui.feedbackEl.textContent = err.message;
       ui.feedbackEl.className = "feedback-text feedback-err";
     } finally {
-      ui.testBtn.disabled = false;
-      ui.testBtn.textContent = t("tg.send_test");
+      tgTestInFlight[context] = false;
+      syncTelegramUI(context);
     }
+  }
+
+  function bindTelegramContextListeners(context) {
+    const ui = getTelegramUI(context);
+    ui.tokenInput.addEventListener("input", function () {
+      if (tgDetectActiveContext === context) {
+        stopTelegramDetect(true);
+      } else {
+        clearTelegramDetectBox(ui.detectBox);
+      }
+      ui.feedbackEl.textContent = "";
+      ui.feedbackEl.className = "feedback-text";
+      syncTelegramUI(context);
+    });
+
+    ui.chatInput.addEventListener("input", function () {
+      const val = ui.chatInput.value.trim();
+      if (tgDetectedMeta.chatId && tgDetectedMeta.chatId !== val) {
+        tgDetectedMeta = { chatId: "", chatLabel: "" };
+      }
+      ui.feedbackEl.textContent = "";
+      ui.feedbackEl.className = "feedback-text";
+      syncTelegramUI(context);
+    });
+
+    ui.manualToggleBtn.addEventListener("click", function () {
+      tgManualOpen[context] = !tgManualOpen[context];
+      syncTelegramUI(context);
+      if (tgManualOpen[context]) {
+        ui.chatInput.focus();
+      }
+    });
   }
 
   // ================================================================
@@ -1308,6 +1482,9 @@
   onboardStartScanBtn.addEventListener("click", function () {
     runGuidedScan("onboarding");
   });
+
+  bindTelegramContextListeners("onboarding");
+  bindTelegramContextListeners("settings");
 
   onboardTgDetectBtn.addEventListener("click", function () {
     startTelegramDetect("onboarding");
@@ -1337,7 +1514,7 @@
     } catch (err) {
       showToast(err.message, true);
     } finally {
-      onboardSaveContinueBtn.disabled = false;
+      syncTelegramUI("onboarding");
     }
   });
 
@@ -1453,6 +1630,7 @@
         payload.tg_token = rawToken;
       }
       const cfg = await apiRequest("POST", "/api/settings", payload);
+      tgManualOpen.settings = false;
       applyConfigToForm(cfg);
       await pollStatus();
       showToast(t("tg.saved_toast"), false);
@@ -1460,6 +1638,7 @@
       showToast(err.message, true);
     } finally {
       saveTgBtn.disabled = false;
+      syncTelegramUI("settings");
     }
   });
 
@@ -1468,6 +1647,8 @@
       return;
     }
     stopTelegramDetect(true);
+    tgTestFeedback.textContent = "";
+    tgTestFeedback.className = "feedback-text";
     try {
       const cfg = await apiRequest("POST", "/api/settings", { clear_tg_token: true });
       applyConfigToForm(cfg);
