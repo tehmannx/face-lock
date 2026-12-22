@@ -67,6 +67,7 @@ def test_lock_before_telegram_ordering_and_clean_camera_reopen_without_execv(
     cameras_created: list[_FakeCamera] = []
     unlock_gate = threading.Event()
     resumed_event = threading.Event()
+    alert_sent_event = threading.Event()
     events: list[MonitorEvent] = []
 
     def camera_factory(_index: int) -> _FakeCamera:
@@ -94,6 +95,9 @@ def test_lock_before_telegram_ordering_and_clean_camera_reopen_without_execv(
         def send_intruder_alert(
             self, snap_path: Path, reason: str = "intruder"
         ) -> NotificationResult:
+            # Camera handle MUST already be released before Telegram dispatch runs.
+            assert len(cameras_created) == 1
+            assert cameras_created[0].released is True
             call_order.append("telegram")
             assert snap_path.is_file()
             return NotificationResult(sent=True)
@@ -113,6 +117,8 @@ def test_lock_before_telegram_ordering_and_clean_camera_reopen_without_execv(
 
     def on_event(ev: MonitorEvent) -> None:
         events.append(ev)
+        if ev.kind == "alert_sent":
+            alert_sent_event.set()
         if ev.kind == "resumed":
             resumed_event.set()
 
@@ -141,9 +147,11 @@ def test_lock_before_telegram_ordering_and_clean_camera_reopen_without_execv(
     try:
         # Wait until engine pauses camera for unlock.
         assert _wait_until(lambda: engine.get_status().paused_for_lock is True)
-        assert call_order == ["snapshot", "lock", "telegram"]
         assert len(cameras_created) == 1
         assert cameras_created[0].released is True
+        # Wait deterministically for the async Telegram alert worker to finish.
+        assert alert_sent_event.wait(timeout=3.0)
+        assert call_order == ["snapshot", "lock", "telegram"]
 
         # Signal screen unlock -> camera reopens cleanly in the SAME process!
         unlock_gate.set()
@@ -971,17 +979,24 @@ def test_on_event_callback_never_holds_engine_lock(tmp_path: Path) -> None:
         eng = engine_ref[0]
         acquired_on_other_thread: list[bool] = []
 
+        # Calling get_status() directly inside on_event must never deadlock.
+        _ = eng.get_status()
+
         def probe() -> None:
-            got = eng._lock.acquire(blocking=False)
+            # Use a bounded blocking acquire rather than blocking=False: if the emitting
+            # thread (currently blocked in t.join()) holds the RLock, acquire(timeout=1.0)
+            # deterministically times out and fails; if a third thread transiently holds
+            # the lock for a few microseconds, acquire succeeds without false positives.
+            got = eng._lock.acquire(timeout=1.0)
             acquired_on_other_thread.append(got)
             if got:
                 eng._lock.release()
-            # Calling get_status() from another thread must also never deadlock.
-            _ = eng.get_status()
+                # Calling get_status() from another thread must also never deadlock.
+                _ = eng.get_status()
 
         t = threading.Thread(target=probe, daemon=True)
         t.start()
-        t.join(timeout=1.5)
+        t.join(timeout=2.0)
         if not acquired_on_other_thread or not acquired_on_other_thread[0]:
             lock_held_events.append(ev.kind)
 
@@ -1045,3 +1060,171 @@ def test_on_event_callback_never_holds_engine_lock(tmp_path: Path) -> None:
         "stopped",
     ):
         assert required_kind in seen_kinds
+
+
+def test_camera_released_immediately_and_stop_unblocked_during_slow_telegram(
+    tmp_path: Path,
+) -> None:
+    """QA-003: Camera releases before slow Telegram I/O and engine.stop() never stalls."""
+    cameras_created: list[_FakeCamera] = []
+    telegram_started = threading.Event()
+    telegram_release = threading.Event()
+    camera_released_at_telegram: list[bool] = []
+
+    def camera_factory(_index: int) -> _FakeCamera:
+        cam = _FakeCamera(opened=True, read_ok=True)
+        cameras_created.append(cam)
+        return cam
+
+    class _OrderedSnapshotStore(SnapshotStore):
+        def save_frame(self, frame, *, now=None, encoder=None) -> Path:
+            return self.save_jpeg_bytes(b"\xff\xd8SNAP\xff\xd9", now=now)
+
+    class _FastLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="test")
+
+    class _SlowBlockingNotifier:
+        is_configured = True
+
+        def send_intruder_alert(
+            self, snap_path: Path, reason: str = "intruder"
+        ) -> NotificationResult:
+            camera_released_at_telegram.append(
+                bool(cameras_created and cameras_created[0].released)
+            )
+            telegram_started.set()
+            telegram_release.wait(timeout=10.0)
+            return NotificationResult(sent=True)
+
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01, lock_cooldown=60.0),
+        recognizer=_FakeRecognizer(unknown_analysis, full_res_confirm=(True, False)),  # type: ignore[arg-type]
+        locker=_FastLocker(),
+        snapshot_store=_OrderedSnapshotStore(tmp_path / "snaps", max_snapshots=5),
+        notifier=_SlowBlockingNotifier(),  # type: ignore[arg-type]
+        camera_factory=camera_factory,
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(5.0),
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert telegram_started.wait(timeout=3.0)
+        assert camera_released_at_telegram == [True]
+        # Even while Telegram is still blocked, paused_for_lock becomes True promptly.
+        assert _wait_until(lambda: engine.get_status().paused_for_lock is True)
+        assert cameras_created[0].released is True
+
+        # engine.stop() must complete promptly without waiting on blocked Telegram network I/O.
+        t0 = time.monotonic()
+        engine.stop(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        assert engine.get_status().running is False
+    finally:
+        telegram_release.set()
+        engine.stop(timeout=2.0)
+
+
+def test_failed_lock_leaves_last_lock_reason_unchanged(tmp_path: Path) -> None:
+    """QA-007: Failed lock() must not overwrite last_lock_reason."""
+    lock_failed_event = threading.Event()
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _FailingLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=False, locker="mock", method="test", error="locker failed")
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(streak_limit=1, interval=0.01, lock_cooldown=60.0),
+        recognizer=_FakeRecognizer(unknown_analysis, full_res_confirm=(True, False)),  # type: ignore[arg-type]
+        locker=_FailingLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps", max_snapshots=5),
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        on_event=lambda ev: lock_failed_event.set() if ev.kind == "lock_failed" else None,
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert lock_failed_event.wait(timeout=3.0)
+        status = engine.get_status()
+        assert status.last_lock_reason is None
+        assert status.last_error == "locker failed"
+    finally:
+        engine.stop()
+
+
+def test_live_update_interval_and_snapshot_store_while_armed(tmp_path: Path) -> None:
+    """QA-005: update_settings(interval=...) and update_snapshot_store() apply live while armed."""
+    owner_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(10, 40, 40, 10), is_known=True, min_distance=0.2),),
+        owner_present=True,
+        unknown_present=False,
+        face_count=1,
+    )
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+    store_v1 = SnapshotStore(tmp_path / "snaps_v1", max_snapshots=50)
+    store_v2 = SnapshotStore(tmp_path / "snaps_v2", max_snapshots=3)
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(interval=0.25, max_snapshots=50),
+        recognizer=_FakeRecognizer(owner_analysis, full_res_confirm=(False, True)),  # type: ignore[arg-type]
+        locker=_NoopLocker(),
+        snapshot_store=store_v1,
+        camera_factory=lambda _: _FakeCamera(opened=True, read_ok=True),
+        annotate_preview=False,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert _wait_until(lambda: engine.get_latest_frame() is not None)
+
+        # Invalid interval is rejected atomically.
+        with pytest.raises(ConfigError):
+            engine.update_settings(interval=-0.5)
+        assert engine._config.interval == 0.25
+
+        # Valid live interval + snapshot_store updates apply immediately while running.
+        engine.update_settings(interval=0.05)
+        engine.update_snapshot_store(store_v2)
+        assert engine._config.interval == 0.05
+        assert engine._snapshot_store is store_v2
+        assert engine._snapshot_store.max_snapshots == 3
+
+        with pytest.raises(TypeError, match="SnapshotStore"):
+            engine.update_snapshot_store("not_a_store")  # type: ignore[arg-type]
+    finally:
+        engine.stop()

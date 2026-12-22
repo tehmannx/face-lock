@@ -16,6 +16,7 @@ from face_lock.config import (
     ConfigError,
     ensure_private_dir,
     load_config,
+    load_config_with_sources,
     load_dotenv,
     save_config,
 )
@@ -240,3 +241,33 @@ def test_load_dotenv_blank_repo_env_falls_back_to_user_env(
     load_dotenv()
     assert os.environ[ENV_TG_TOKEN] == "real_user_token"
     assert os.environ[ENV_TG_CHAT_ID] == "987654"
+
+
+def test_load_config_with_sources_separates_persisted_json_and_env_overrides(
+    tmp_path: Path,
+) -> None:
+    """QA-002: load_config_with_sources tracks persisted JSON Telegram fields vs env overrides."""
+    cfg_path = tmp_path / "config.json"
+    save_config(
+        AppConfig(telegram_token="json_token", telegram_chat_id="json_chat"),
+        cfg_path,
+    )
+
+    with_env = load_config_with_sources(
+        cfg_path,
+        env={ENV_TG_TOKEN: "env_token", ENV_TG_CHAT_ID: "env_chat"},
+    )
+    assert with_env.config.telegram_token == "env_token"
+    assert with_env.config.telegram_chat_id == "env_chat"
+    assert with_env.persisted_telegram_token == "json_token"
+    assert with_env.persisted_telegram_chat_id == "json_chat"
+    assert with_env.tg_token_from_env is True
+    assert with_env.tg_chat_id_from_env is True
+
+    no_env = load_config_with_sources(cfg_path, env={})
+    assert no_env.config.telegram_token == "json_token"
+    assert no_env.config.telegram_chat_id == "json_chat"
+    assert no_env.persisted_telegram_token == "json_token"
+    assert no_env.persisted_telegram_chat_id == "json_chat"
+    assert no_env.tg_token_from_env is False
+    assert no_env.tg_chat_id_from_env is False

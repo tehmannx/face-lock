@@ -30,7 +30,7 @@ from face_lock.config import (
     LEGACY_ENCODINGS_PATH,
     AppConfig,
     ConfigError,
-    load_config,
+    load_config_with_sources,
     save_config,
 )
 from face_lock.enrollment import (
@@ -240,7 +240,12 @@ class FaceLockController:
         self._on_status_change = on_status_change
         self._annotate_preview = annotate_preview
 
-        self._config: AppConfig = load_config(self._config_path)
+        loaded_cfg = load_config_with_sources(self._config_path)
+        self._config: AppConfig = loaded_cfg.config
+        self._persisted_tg_token: str = loaded_cfg.persisted_telegram_token
+        self._persisted_tg_chat_id: str = loaded_cfg.persisted_telegram_chat_id
+        self._tg_token_from_env: bool = loaded_cfg.tg_token_from_env
+        self._tg_chat_id_from_env: bool = loaded_cfg.tg_chat_id_from_env
         if camera_override is not None:
             self._config.camera_index = camera_override
             self._config.validate()
@@ -832,6 +837,8 @@ class FaceLockController:
         """Return settings with Telegram bot token strictly masked (never raw)."""
         with self._op_lock:
             cfg = replace(self._config)
+            tg_token_from_env = self._tg_token_from_env
+            tg_chat_id_from_env = self._tg_chat_id_from_env
         return {
             "mode": cfg.mode.value,
             "tolerance": cfg.tolerance,
@@ -849,6 +856,8 @@ class FaceLockController:
             "tg_token_set": bool(cfg.telegram_token),
             "tg_token_masked": mask_token(cfg.telegram_token),
             "tg_chat_id": cfg.telegram_chat_id,
+            "tg_token_from_env": tg_token_from_env,
+            "tg_chat_id_from_env": tg_chat_id_from_env,
         }
 
     def update_config(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -885,15 +894,23 @@ class FaceLockController:
                 if "language" in payload:
                     candidate.language = payload["language"]
 
+                persisted_tg_token = self._persisted_tg_token
+                persisted_tg_chat_id = self._persisted_tg_chat_id
+                tg_token_from_env = self._tg_token_from_env
+                tg_chat_id_from_env = self._tg_chat_id_from_env
+
+                chat_id_supplied = "tg_chat_id" in payload or "telegram_chat_id" in payload
                 if "tg_chat_id" in payload:
                     candidate.telegram_chat_id = payload["tg_chat_id"]
                 elif "telegram_chat_id" in payload:
                     candidate.telegram_chat_id = payload["telegram_chat_id"]
 
                 # Preserve existing token unless cleared or replaced with a non-empty value.
+                token_updated = False
                 clear_token = payload.get("clear_tg_token")
                 if clear_token is True:
                     candidate.telegram_token = ""
+                    token_updated = True
                 else:
                     raw_token = payload.get("tg_token", payload.get("telegram_token"))
                     if raw_token is not None:
@@ -901,8 +918,17 @@ class FaceLockController:
                             raise ConfigError("tg_token must be a string.")
                         if raw_token.strip():
                             candidate.telegram_token = raw_token.strip()
+                            token_updated = True
 
                 candidate.validate()
+
+                if chat_id_supplied:
+                    persisted_tg_chat_id = candidate.telegram_chat_id
+                    tg_chat_id_from_env = False
+                if token_updated:
+                    persisted_tg_token = candidate.telegram_token
+                    tg_token_from_env = False
+
                 prev_camera_index = self._config.camera_index
                 camera_changed = candidate.camera_index != prev_camera_index
                 restart_monitor_armed: bool | None = None
@@ -952,8 +978,17 @@ class FaceLockController:
                         with contextlib.suppress(Exception):
                             probe_cap.release()
 
-                save_config(candidate, self._config_path)
+                disk_config = replace(
+                    candidate,
+                    telegram_token=persisted_tg_token,
+                    telegram_chat_id=persisted_tg_chat_id,
+                )
+                save_config(disk_config, self._config_path)
                 self._config = candidate
+                self._persisted_tg_token = persisted_tg_token
+                self._persisted_tg_chat_id = persisted_tg_chat_id
+                self._tg_token_from_env = tg_token_from_env
+                self._tg_chat_id_from_env = tg_chat_id_from_env
                 self._snapshot_store = SnapshotStore(
                     directory=self._snapshots_dir,
                     max_snapshots=candidate.max_snapshots,
@@ -966,12 +1001,14 @@ class FaceLockController:
                     self._engine.update_settings(
                         mode=candidate.mode,
                         tolerance=candidate.tolerance,
+                        interval=candidate.interval,
                         owner_grace=candidate.owner_grace,
                         walk_away_seconds=candidate.walk_away_seconds,
                         streak_limit=candidate.streak_limit,
                         shoulder_surf_streak=candidate.shoulder_surf_streak,
                         lock_cooldown=candidate.lock_cooldown,
                     )
+                    self._engine.update_snapshot_store(self._snapshot_store)
                     self._engine.update_notifier(self._make_notifier(candidate))
         except ControllerError:
             if notify_on_error:

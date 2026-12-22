@@ -354,10 +354,11 @@ class FaceRecognizer:
         ``owner_grace`` when the owner was genuinely recognized at full resolution
         (never on a phantom no-face frame).
 
-        When ``require_no_owner=True`` and standard detection does not recognize
-        the owner, runs a full-resolution CLAHE rescue detection pass and encodes
-        newly discovered non-overlapping boxes from the original unenhanced RGB
-        frame so backlit owners are never falsely locked out.
+        When ``enhance_fallback=True`` and either ``require_no_owner and not any_owner``
+        or ``not any_unknown``, runs a full-resolution CLAHE rescue detection pass and
+        classifies newly discovered non-overlapping boxes using encodings strictly from
+        the original unenhanced RGB frame so backlit owners are never falsely locked out
+        and backlit intruders / shoulder-surfers are not dropped.
         """
         backend = self.ensure_ready()
         rgb = _bgr_to_rgb(frame_bgr)
@@ -377,7 +378,7 @@ class FaceRecognizer:
                 else:
                     any_unknown = True
 
-        if enhance_fallback and require_no_owner and not any_owner:
+        if enhance_fallback and ((require_no_owner and not any_owner) or (not any_unknown)):
             enhanced_rgb = enhance_low_contrast_rgb(rgb)
             extra_candidates = self.detect_locations_rgb(enhanced_rgb, upsample=1)
             new_locations = _merge_non_overlapping_boxes(
@@ -392,6 +393,8 @@ class FaceRecognizer:
                     min_dist = float(distances.min()) if distances.size else float("inf")
                     if min_dist < tolerance:
                         any_owner = True
+                    else:
+                        any_unknown = True
 
         if require_no_owner:
             return (not any_owner) and any_unknown, any_owner

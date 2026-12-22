@@ -398,3 +398,96 @@ def test_tray_run_handles_ctrl_c_via_windows_console_handler_idempotently(
         assert unregistered == registered
     finally:
         controller.shutdown()
+
+
+def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-007: When tray.run() fails, run_ui_app clears tray_ref so refresh()/stop() stop firing."""
+    import threading
+
+    from face_lock import app as app_mod
+
+    refresh_calls: list[str] = []
+    stop_calls: list[str] = []
+    created_controller: list[FaceLockController] = []
+    quit_callbacks: list[Any] = []
+    driver_errors: list[BaseException] = []
+    driver_holder: list[threading.Thread] = []
+    headless_entered = threading.Event()
+
+    class _FailingTray:
+        def __init__(self, controller: Any, url: str, on_quit: Any = None) -> None:
+            if on_quit is not None:
+                quit_callbacks.append(on_quit)
+
+        def run(self) -> None:
+            raise RuntimeError("No X11 display available")
+
+        def refresh(self) -> None:
+            refresh_calls.append("refresh")
+
+        def stop(self) -> None:
+            stop_calls.append("stop")
+
+    orig_controller_cls = app_mod.FaceLockController
+
+    def fake_controller(*args: Any, **kwargs: Any) -> FaceLockController:
+        kwargs["recognizer"] = _FakeRecognizer()
+        kwargs["locker"] = _FakeLocker()
+        kwargs["camera_factory"] = lambda _idx: _FakeCamera()
+        kwargs["annotate_preview"] = False
+        ctrl = orig_controller_cls(*args, **kwargs)
+        created_controller.append(ctrl)
+        return ctrl
+
+    def trigger_status_and_shutdown() -> None:
+        try:
+            ctrl = created_controller[0]
+            # Invoke status listener both synchronously and via async controller update.
+            assert ctrl._on_status_change is not None
+            ctrl._on_status_change()
+            ctrl.update_config({"language": "fr"})
+            assert quit_callbacks
+        except BaseException as exc:
+            driver_errors.append(exc)
+        finally:
+            # Always trigger _request_shutdown so run_ui_app() can never hang on failure.
+            if quit_callbacks:
+                quit_callbacks[0]()
+
+    orig_warning = app_mod.logger.warning
+
+    def spy_warning(msg: str, *args: Any, **kwargs: Any) -> None:
+        orig_warning(msg, *args, **kwargs)
+        if "falling back to headless mode" in msg and not headless_entered.is_set():
+            headless_entered.set()
+            driver = threading.Thread(target=trigger_status_and_shutdown, daemon=True)
+            driver_holder.append(driver)
+            driver.start()
+
+    monkeypatch.setattr(app_mod, "load_dotenv", lambda: None)
+    monkeypatch.setattr(app_mod, "FaceLockTray", _FailingTray)
+    monkeypatch.setattr(app_mod, "FaceLockController", fake_controller)
+    monkeypatch.setattr(app_mod.logger, "warning", spy_warning)
+
+    rc = app_mod.run_ui_app(
+        port=0,
+        open_browser=False,
+        enable_tray=True,
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    assert driver_holder, "Expected headless fallback warning to launch driver thread"
+    driver_holder[0].join(timeout=5.0)
+    assert not driver_holder[0].is_alive()
+
+    if driver_errors:
+        raise driver_errors[0]
+
+    assert rc == 0
+    assert headless_entered.is_set()
+    assert refresh_calls == []
+    assert stop_calls == []

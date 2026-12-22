@@ -54,6 +54,9 @@
 
   // Snapshots gallery & lightbox state
   let snapshotsList = [];
+  let lastRenderedSnapshotKeys = null;
+  let snapshotsInFlight = false;
+  let snapshotsPollTimer = null;
   const selectedSnapshots = new Set();
   const deletingSnapshots = new Set();
   let bulkDeleteInFlight = false;
@@ -458,7 +461,7 @@
       tabPanels[key].classList.toggle("hidden", key !== tabName);
     });
     if (tabName === "snapshots") {
-      refreshSnapshots();
+      refreshSnapshots({ showErrors: false });
     } else if (tabName === "settings" && !camerasLoaded) {
       fetchCameras(false, false);
     }
@@ -1187,9 +1190,24 @@
     renderLightbox();
   }
 
+  function snapshotKeysEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function renderSnapshotsGrid() {
     updateSnapshotsBadge();
     syncSelectionBar();
+    lastRenderedSnapshotKeys = snapshotsList.map(function (item) {
+      return item.filename;
+    });
 
     snapshotsGrid.textContent = "";
     if (!snapshotsList.length) {
@@ -1360,7 +1378,7 @@
     try {
       const res = await apiRequest("POST", "/api/snapshots/delete", { filenames: filenames });
       selectedSnapshots.clear();
-      await refreshSnapshots();
+      await refreshSnapshots({ showErrors: true, forceRender: true });
       showToast(t("snapshots.deleted_bulk_toast", { count: res.deleted_count || 0 }), false);
     } catch (err) {
       showToast(t("snapshots.delete_error", { error: err.message }), true);
@@ -1370,18 +1388,28 @@
     }
   }
 
-  async function refreshSnapshots() {
+  async function refreshSnapshots(opts) {
+    const showErrors = Boolean(opts && opts.showErrors);
+    const background = Boolean(opts && opts.background);
+    const forceRender = Boolean(opts && opts.forceRender);
+    if (snapshotsInFlight) {
+      return;
+    }
+    if (background && document.hidden) {
+      return;
+    }
+    snapshotsInFlight = true;
     try {
       const data = await apiRequest("GET", "/api/snapshots");
       const list = Array.isArray(data.snapshots) ? data.snapshots : [];
+      const nextKeys = list.map(function (item) {
+        return item.filename;
+      });
+      const unchanged = snapshotKeysEqual(lastRenderedSnapshotKeys, nextKeys);
       snapshotsList = list;
 
       // Prune selection entries that no longer exist on disk.
-      const validSet = new Set(
-        list.map(function (item) {
-          return item.filename;
-        })
-      );
+      const validSet = new Set(nextKeys);
       Array.from(selectedSnapshots).forEach(function (name) {
         if (!validSet.has(name)) {
           selectedSnapshots.delete(name);
@@ -1402,13 +1430,24 @@
             lightboxIndex = Math.min(Math.max(0, lightboxIndex), snapshotsList.length - 1);
             lightboxFilename = snapshotsList[lightboxIndex].filename;
           }
-          renderLightbox();
+          if (!unchanged || forceRender) {
+            renderLightbox();
+          }
         }
       }
 
-      renderSnapshotsGrid();
+      if (unchanged && !forceRender) {
+        updateSnapshotsBadge();
+        syncSelectionBar();
+      } else {
+        renderSnapshotsGrid();
+      }
     } catch (err) {
-      showToast(t("snapshots.load_error", { error: err.message }), true);
+      if (showErrors) {
+        showToast(t("snapshots.load_error", { error: err.message }), true);
+      }
+    } finally {
+      snapshotsInFlight = false;
     }
   }
 
@@ -2379,7 +2418,9 @@
     }
   });
 
-  refreshSnapsBtn.addEventListener("click", refreshSnapshots);
+  refreshSnapsBtn.addEventListener("click", function () {
+    refreshSnapshots({ showErrors: true });
+  });
 
   if (snapsSelectAllBtn) {
     snapsSelectAllBtn.addEventListener("click", function () {
@@ -2468,7 +2509,7 @@
       if (lightboxOpen) {
         closeLightbox();
       }
-      await refreshSnapshots();
+      await refreshSnapshots({ showErrors: true, forceRender: true });
       showToast(t("snapshots.cleared_toast", { count: res.deleted || 0 }), false);
     } catch (err) {
       showToast(err.message, true);
@@ -2490,6 +2531,25 @@
     }, 350);
   }
 
+  function scheduleSnapshotsPoll() {
+    if (snapshotsPollTimer) {
+      clearTimeout(snapshotsPollTimer);
+    }
+    snapshotsPollTimer = setTimeout(async function () {
+      snapshotsPollTimer = null;
+      if (!document.hidden) {
+        await refreshSnapshots({ background: true, showErrors: false });
+      }
+      scheduleSnapshotsPoll();
+    }, 15000);
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      refreshSnapshots({ background: true, showErrors: false });
+    }
+  });
+
   // Initial load & self-scheduling polling loops
   async function init() {
     let initialLang = normalizeBrowserLang(navigator.language || "en");
@@ -2505,12 +2565,12 @@
 
     await loadLanguage(initialLang, false);
     await pollStatus();
-    await refreshSnapshots();
+    await refreshSnapshots({ showErrors: false });
     await pollPreview();
 
     scheduleStatusPoll();
     schedulePreviewPoll();
-    setInterval(refreshSnapshots, 15000);
+    scheduleSnapshotsPoll();
   }
 
   init();

@@ -34,6 +34,7 @@ from face_lock.storage import validate_encodings_array
 logger = logging.getLogger(__name__)
 
 PREVIEW_WIDTH: int = 320
+MAX_CONCURRENT_ALERTS: int = 4
 
 
 class _FrameGrabber:
@@ -317,6 +318,7 @@ class MonitorEngine:
         self._lock = threading.RLock()
         self._lock_depth = 0
         self._pending_events: list[MonitorEvent] = []
+        self._alert_slots = threading.BoundedSemaphore(MAX_CONCURRENT_ALERTS)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._running = False
@@ -497,6 +499,7 @@ class MonitorEngine:
         self,
         *,
         tolerance: float | None = None,
+        interval: float | None = None,
         owner_grace: float | None = None,
         walk_away_seconds: float | None = None,
         streak_limit: int | None = None,
@@ -509,6 +512,8 @@ class MonitorEngine:
             updates: dict[str, Any] = {}
             if tolerance is not None:
                 updates["tolerance"] = tolerance
+            if interval is not None:
+                updates["interval"] = interval
             if owner_grace is not None:
                 updates["owner_grace"] = owner_grace
             if walk_away_seconds is not None:
@@ -543,6 +548,15 @@ class MonitorEngine:
             f"Loaded {int(validated.shape[0])} face encodings.",
             encodings_count=int(validated.shape[0]),
         )
+
+    def update_snapshot_store(self, snapshot_store: SnapshotStore) -> None:
+        """Atomically replace the active snapshot store (e.g., updated ``max_snapshots``)."""
+        if not isinstance(snapshot_store, SnapshotStore):
+            raise TypeError(
+                f"snapshot_store must be a SnapshotStore, got {type(snapshot_store).__name__}"
+            )
+        with self._lock:
+            self._snapshot_store = snapshot_store
 
     def update_notifier(self, notifier: TelegramNotifier) -> None:
         """Atomically replace the active Telegram notifier."""
@@ -689,13 +703,65 @@ class MonitorEngine:
                 return False
         return False
 
+    def _dispatch_alert_async(
+        self,
+        notifier: TelegramNotifier,
+        snap_path: Path,
+        reason: str,
+    ) -> None:
+        """Send an intruder Telegram alert on a bounded daemon thread without blocking lock/stop."""
+        if not self._alert_slots.acquire(blocking=False):
+            self._emit(
+                "alert_failed",
+                "Telegram alert skipped: too many alert requests already in flight.",
+                reason=reason,
+                error="Alert worker queue full.",
+            )
+            return
+
+        def _worker() -> None:
+            try:
+                notif = notifier.send_intruder_alert(snap_path, reason=reason)
+            except Exception as exc:
+                self._emit(
+                    "alert_failed",
+                    f"Telegram alert failed: {exc}",
+                    reason=reason,
+                    error=str(exc),
+                )
+            else:
+                if notif.sent:
+                    self._emit("alert_sent", "Telegram alert sent.", reason=reason)
+                else:
+                    self._emit(
+                        "alert_failed",
+                        f"Telegram alert failed: {notif.error}",
+                        reason=reason,
+                        error=notif.error,
+                    )
+            finally:
+                self._alert_slots.release()
+
+        thread = threading.Thread(
+            target=_worker,
+            name="face-lock-telegram-alert",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except BaseException:
+            self._alert_slots.release()
+            raise
+
     def _handle_lock_action(
         self,
         action: LockAction,
         clean_frame: np.ndarray,
         stop_event: threading.Event,
+        *,
+        release_camera: Callable[[], None] | None = None,
     ) -> bool:
-        """Confirm full-res (when needed), save snapshot, lock FIRST, then alert Telegram."""
+        """Confirm full-res (when needed), save snapshot, lock, release camera, then alert."""
         with self._lock:
             tolerance = self._config.tolerance
             known_encodings = self._known_encodings
@@ -762,11 +828,12 @@ class MonitorEngine:
                 self._sm.cancel_pending_lock(self._clock(), owner_recognized=False)
                 return False
             notifier = self._notifier
+            snapshot_store = self._snapshot_store
 
         snap_path: Path | None = None
         if action.capture_snapshot:
             try:
-                snap_path = self._snapshot_store.save_frame(clean_frame)
+                snap_path = snapshot_store.save_frame(clean_frame)
                 with self._lock:
                     self._last_snapshot_path = snap_path
                 self._emit(
@@ -782,15 +849,19 @@ class MonitorEngine:
                     error=str(exc),
                 )
 
-        # Lock FIRST, alert AFTER: network I/O must never delay screen locking.
+        # Lock FIRST, release camera immediately, alert AFTER: network I/O must never
+        # delay screen locking, hold the camera handle open, or block stop().
         self._emit("lock_triggered", f"Locking screen ({action.reason}).", reason=action.reason)
         lock_result: LockResult = self._locker.lock()
         with self._lock:
-            self._last_lock_reason = action.reason
-            if not lock_result.success:
+            if lock_result.success:
+                self._last_lock_reason = action.reason
+            else:
                 self._last_error = lock_result.error
 
         if lock_result.success:
+            if release_camera is not None:
+                release_camera()
             self._emit(
                 "lock_succeeded",
                 f"Screen locked via {lock_result.locker}:{lock_result.method}.",
@@ -808,16 +879,7 @@ class MonitorEngine:
             )
 
         if action.send_alert and snap_path is not None and notifier.is_configured:
-            notif = notifier.send_intruder_alert(snap_path, reason=action.reason)
-            if notif.sent:
-                self._emit("alert_sent", "Telegram alert sent.", reason=action.reason)
-            else:
-                self._emit(
-                    "alert_failed",
-                    f"Telegram alert failed: {notif.error}",
-                    reason=action.reason,
-                    error=notif.error,
-                )
+            self._dispatch_alert_async(notifier, snap_path, action.reason)
 
         return lock_result.success
 
@@ -935,13 +997,25 @@ class MonitorEngine:
                     self._latest_detections = detections_cache
 
                 if transition.action is not None:
-                    locked = self._handle_lock_action(transition.action, clean_frame, stop_event)
+
+                    def _release_camera() -> None:
+                        nonlocal grabber
+                        if grabber is not None:
+                            grabber.stop()
+                            grabber = None
+
+                    locked = self._handle_lock_action(
+                        transition.action,
+                        clean_frame,
+                        stop_event,
+                        release_camera=_release_camera,
+                    )
                     if locked and not stop_event.is_set():
-                        # Release the camera handle BEFORE publishing paused_for_lock = True
-                        # so any caller or UI observing paused_for_lock is strictly guaranteed
-                        # the camera is already closed (NO os.execv; UI + tray stay alive).
-                        grabber.stop()
-                        grabber = None
+                        # Camera handle is already released right after lock() (idempotent
+                        # fallback here) strictly BEFORE publishing paused_for_lock = True
+                        # so any caller or UI observing paused_for_lock is guaranteed the
+                        # camera is closed (NO os.execv; UI + tray stay alive).
+                        _release_camera()
                         with self._lock:
                             if stop_event.is_set():
                                 break
