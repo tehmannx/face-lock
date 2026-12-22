@@ -12,6 +12,7 @@ from typing import Protocol
 
 import numpy as np
 
+from face_lock.camera import open_camera
 from face_lock.config import DEFAULT_ENCODINGS_PATH
 from face_lock.storage import ENCODING_DIM, save_encodings
 
@@ -296,8 +297,10 @@ def run_cli_enrollment(
     print("Press SPACE to capture (aim for 6–10 captures, various angles).")
     print("Press Q when done.\n")
 
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
+    cap = open_camera(camera_index)
+    if cap is None or not cap.isOpened():
+        if cap is not None:
+            cap.release()
         raise RuntimeError(
             "Cannot open camera. Check OS camera permissions and ensure no other app is using it."
         )

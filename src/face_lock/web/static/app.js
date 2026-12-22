@@ -63,6 +63,7 @@
   let lightboxDeleteInFlight = false;
 
   // Onboarding & Scan state
+  let activeTopLevelView = null;
   let inOnboardingStep2 = false;
   let onboardingCameraStarted = false;
   let reenrollModalOpen = false;
@@ -593,6 +594,7 @@
     }
 
     if (source === "onboarding") {
+      onboardingCameraFailed = false;
       if (scanRunning) {
         scanAbort = true;
         scanRunning = false;
@@ -827,7 +829,7 @@
   }
 
   async function ensureOnboardingCameraStarted() {
-    if (onboardingCameraStarted) {
+    if (onboardingCameraStarted || onboardingCameraFailed || cameraSwitchInFlight) {
       return;
     }
     onboardingCameraStarted = true;
@@ -847,6 +849,8 @@
       onboardingCameraFailed = true;
       ui.badgeEl.textContent = err.message;
       ui.badgeEl.className = "face-badge badge-err";
+      ui.startBtn.disabled = false;
+      ui.startBtn.textContent = t("onboarding.retry_scan");
       renderCameraSelectors();
       fetchCameras(true, false);
     }
@@ -854,6 +858,7 @@
 
   function showOnboardingStep(stepNum) {
     if (stepNum === 1) {
+      activeTopLevelView = "onboarding_step1";
       stopTelegramDetect(true);
       inOnboardingStep2 = false;
       stepPill1.className = "step-pill active";
@@ -862,6 +867,7 @@
       onboardStep2.classList.add("hidden");
       ensureOnboardingCameraStarted();
     } else {
+      activeTopLevelView = "onboarding_step2";
       inOnboardingStep2 = true;
       tgManualOpen.onboarding = false;
       clearTelegramDetectBox(onboardTgDetectBox);
@@ -879,15 +885,20 @@
     if (!st.enrolled) {
       onboardingView.classList.remove("hidden");
       dashboardView.classList.add("hidden");
-      showOnboardingStep(1);
+      if (activeTopLevelView !== "onboarding_step1") {
+        showOnboardingStep(1);
+      }
       return;
     }
     if (inOnboardingStep2) {
+      activeTopLevelView = "onboarding_step2";
       onboardingView.classList.remove("hidden");
       dashboardView.classList.add("hidden");
       return;
     }
+    activeTopLevelView = "dashboard";
     onboardingCameraStarted = false;
+    onboardingCameraFailed = false;
     onboardingView.classList.add("hidden");
     dashboardView.classList.remove("hidden");
   }
@@ -1042,7 +1053,9 @@
   }
 
   function formatSnapshotStamp(filename) {
-    const m = /^intruder_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(\d{6})\.jpg$/.exec(filename);
+    const m = /^intruder_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(\d{6})(?:_(\d{3}))?\.jpg$/.exec(
+      filename
+    );
     if (!m) {
       return filename;
     }
@@ -1492,7 +1505,14 @@
 
     try {
       if (!currentStatus || !currentStatus.enrolling) {
+        if (mode === "onboarding") {
+          onboardingCameraFailed = false;
+        }
         const started = await apiRequest("POST", "/api/enrollment/start", {});
+        if (mode === "onboarding") {
+          onboardingCameraStarted = true;
+          onboardingCameraFailed = false;
+        }
         renderPoseGauge(ui, started, true);
       }
 
@@ -1604,6 +1624,13 @@
       }
     } catch (err) {
       if (!scanAbort) {
+        if (mode === "onboarding" && (!currentStatus || !currentStatus.enrolling)) {
+          onboardingCameraStarted = false;
+          onboardingCameraFailed = true;
+          ui.badgeEl.textContent = err.message;
+          ui.badgeEl.className = "face-badge badge-err";
+          renderCameraSelectors();
+        }
         showToast(t("enroll.scan_error", { error: err.message }), true);
         ui.startBtn.disabled = false;
         ui.startBtn.textContent = t("onboarding.retry_scan");
@@ -2269,7 +2296,9 @@
     stopTelegramDetect(true);
     try {
       await apiRequest("DELETE", "/api/enrollment");
+      activeTopLevelView = null;
       onboardingCameraStarted = false;
+      onboardingCameraFailed = false;
       inOnboardingStep2 = false;
       await pollStatus();
       showToast(t("profile.deleted_toast"), false);

@@ -155,6 +155,55 @@ def test_run_cli_enrollment_bails_on_consecutive_camera_failures(
     assert len(sleep_calls) == 2
 
 
+def test_run_cli_enrollment_uses_open_camera(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    open_calls: list[int] = []
+
+    class _ImmediateQuitCap:
+        released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return False, None
+
+        def release(self) -> None:
+            self.released = True
+
+    cap = _ImmediateQuitCap()
+
+    def fake_open_camera(index: int) -> _ImmediateQuitCap:
+        open_calls.append(index)
+        return cap
+
+    def forbidden_video_capture(_index: int):
+        raise AssertionError("run_cli_enrollment must use open_camera(), not cv2.VideoCapture()")
+
+    fake_cv2 = SimpleNamespace(
+        WINDOW_AUTOSIZE=1,
+        VideoCapture=forbidden_video_capture,
+        namedWindow=lambda name, flags: None,
+        waitKey=lambda _ms: ord("q"),
+        destroyAllWindows=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    monkeypatch.setattr(enrollment_mod, "open_camera", fake_open_camera)
+
+    with pytest.raises(RuntimeError, match="enrollment cancelled"):
+        run_cli_enrollment(
+            encodings_path=tmp_path / "encodings.npz",
+            camera_index=2,
+            detector=_StubDetector([], []),
+        )
+
+    assert open_calls == [2]
+    assert cap.released is True
+
+
 def _make_68pt_landmarks(
     *, chin_left: int = 100, chin_right: int = 300, nose_x: int = 200
 ) -> dict[str, list[tuple[int, int]]]:

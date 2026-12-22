@@ -1507,3 +1507,381 @@ def test_bulk_snapshot_delete_endpoint_validation_and_guards(web_env: dict[str, 
     assert not (snaps_dir / snap1).exists()
     assert not (snaps_dir / snap2).exists()
     assert (snaps_dir / snap3).is_file()
+
+
+def test_collision_suffixed_snapshots_listed_served_and_deleted(web_env: dict[str, Any]) -> None:
+    """P2: snapshots with SnapshotStore's _001 collision suffix work across all routes."""
+    port = web_env["port"]
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+
+    snap_a = "intruder_20261222_120000_123456_001.jpg"
+    snap_b = "intruder_20261222_120000_123456_002.jpg"
+    (snaps_dir / snap_a).write_bytes(b"\xff\xd8COLLISION_A\xff\xd9")
+    (snaps_dir / snap_b).write_bytes(b"\xff\xd8COLLISION_B\xff\xd9")
+
+    st, _, body = _raw_request(
+        port, "GET", "/api/snapshots", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    listed = [s["filename"] for s in json.loads(body)["snapshots"]]
+    assert listed == [snap_b, snap_a]
+
+    st, hdrs, body = _raw_request(
+        port, "GET", f"/api/snapshots/{snap_a}", headers={"Host": f"127.0.0.1:{port}"}
+    )
+    assert st == 200
+    assert hdrs["content-type"] == "image/jpeg"
+    assert body == b"\xff\xd8COLLISION_A\xff\xd9"
+
+    st, _, body = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap_a}",
+        headers=_auth_headers(web_env, json_ct=False),
+    )
+    assert st == 200
+    assert json.loads(body) == {"ok": True, "deleted": snap_a, "remaining": 1}
+
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"filenames": [snap_b]}).encode(),
+    )
+    assert st == 200
+    assert json.loads(body) == {
+        "ok": True,
+        "deleted": [snap_b],
+        "deleted_count": 1,
+        "remaining": 0,
+    }
+
+
+def test_stop_monitor_timeout_returns_409_and_preserves_engine_single_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: _stop_monitor_locked() timeout must return 409 and keep _engine intact."""
+    from types import SimpleNamespace
+
+    from face_lock.state_machine import EngineState
+
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    camera_opens: list[int] = []
+
+    class _StuckEngine:
+        def __init__(self) -> None:
+            self.stop_calls = 0
+
+        def get_status(self) -> Any:
+            return SimpleNamespace(
+                running=True,
+                state=EngineState.ARMED,
+                paused_for_lock=False,
+                unknown_streak=0,
+                last_lock_reason=None,
+                last_lock_time=None,
+                last_error="",
+            )
+
+        def stop(self, timeout: float = 5.0) -> None:
+            self.stop_calls += 1  # Simulates worker thread still alive after timeout.
+
+        def get_active_camera_info(self) -> tuple[int, tuple[int, int] | None]:
+            return (0, (640, 480))
+
+        def get_latest_frame_and_detections(self) -> tuple[Any, tuple[Any, ...]]:
+            return (None, ())
+
+    def fake_camera_factory(idx: int) -> _FakeCamera:
+        camera_opens.append(idx)
+        return _FakeCamera(opened=True)
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=fake_camera_factory,
+        annotate_preview=False,
+    )
+    stuck = _StuckEngine()
+    controller._engine = stuck  # type: ignore[assignment]
+
+    server = create_web_server(controller, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    env = {
+        "port": server.bound_port,
+        "csrf": server.csrf_token,
+        "session": server.session_token,
+    }
+    port = server.bound_port
+
+    try:
+        # 1. start_enrollment() -> 409 + Connection: close, keeps _engine, opens ZERO cameras!
+        st, hdrs, _ = _raw_request(
+            port, "POST", "/api/enrollment/start", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 409
+        assert hdrs.get("connection", "").lower() == "close"
+        assert controller._engine is stuck
+        assert camera_opens == []
+
+        # 2. disarm() -> 409 + preserves _engine.
+        st, hdrs, _ = _raw_request(
+            port, "POST", "/api/disarm", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 409
+        assert hdrs.get("connection", "").lower() == "close"
+        assert controller._engine is stuck
+
+        # 3. camera_index switch -> 409 + preserves _engine + does NOT mutate config.json!
+        st, hdrs, _ = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"camera_index": 1}).encode(),
+        )
+        assert st == 409
+        assert hdrs.get("connection", "").lower() == "close"
+        assert controller._engine is stuck
+        assert controller.get_public_config()["camera_index"] == 0
+        assert camera_opens == []
+        assert stuck.stop_calls == 3
+
+        # 4. shutdown() uses force_clear=True and completes cleanly without raising.
+        controller.shutdown()
+        assert controller._engine is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        controller.shutdown()
+
+
+def test_concurrent_enrollment_capture_serialized_and_stale_gen_rejected(
+    web_env: dict[str, Any],
+) -> None:
+    """P1: concurrent captures serialize encode calls & reject stale-generation sessions."""
+    port = web_env["port"]
+    recognizer: _FakeRecognizer = web_env["recognizer"]
+    controller: FaceLockController = web_env["controller"]
+
+    st, _, _ = _raw_request(
+        port, "POST", "/api/enrollment/start", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+
+    # Part 1: Two concurrent captures must NEVER run encode_faces_rgb() concurrently.
+    encode_lock = threading.Lock()
+    active_encodes = 0
+    max_concurrent_encodes = 0
+    orig_encode = recognizer.encode_faces_rgb
+
+    def serialized_probe_encode(rgb_frame: np.ndarray, locations: Any) -> list[np.ndarray]:
+        nonlocal active_encodes, max_concurrent_encodes
+        with encode_lock:
+            active_encodes += 1
+            max_concurrent_encodes = max(max_concurrent_encodes, active_encodes)
+        time.sleep(0.06)
+        try:
+            return orig_encode(rgb_frame, locations)
+        finally:
+            with encode_lock:
+                active_encodes -= 1
+
+    recognizer.encode_faces_rgb = serialized_probe_encode  # type: ignore[method-assign]
+    recognizer.pose_yaw = 0.0
+
+    results: list[int] = []
+
+    def do_capture() -> None:
+        code, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/enrollment/capture",
+            headers=_auth_headers(web_env),
+            body=json.dumps({"angle": "center"}).encode(),
+        )
+        results.append(code)
+
+    t1 = threading.Thread(target=do_capture, daemon=True)
+    t2 = threading.Thread(target=do_capture, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert results == [200, 200]
+    assert max_concurrent_encodes == 1
+
+    # Part 2: Camera hot-switch mid-capture increments _enrollment_gen and rejects stale capture!
+    entered_encode = threading.Event()
+    release_encode = threading.Event()
+
+    def blocking_encode(rgb_frame: np.ndarray, locations: Any) -> list[np.ndarray]:
+        entered_encode.set()
+        release_encode.wait(timeout=5.0)
+        return orig_encode(rgb_frame, locations)
+
+    recognizer.encode_faces_rgb = blocking_encode  # type: ignore[method-assign]
+    recognizer.pose_yaw = -0.15  # Matches "left"
+
+    stale_result: list[tuple[int, dict[str, Any]]] = []
+
+    def do_stale_capture() -> None:
+        code, hdrs, body = _raw_request(
+            port,
+            "POST",
+            "/api/enrollment/capture",
+            headers=_auth_headers(web_env),
+            body=json.dumps({"angle": "left"}).encode(),
+        )
+        stale_result.append((code, {"conn": hdrs.get("connection", ""), "body": json.loads(body)}))
+
+    t_stale = threading.Thread(target=do_stale_capture, daemon=True)
+    t_stale.start()
+    try:
+        assert entered_encode.wait(timeout=3.0)
+        # Hot-switch camera while capture is mid-encoding -> must NOT block & bumps generation!
+        st_switch, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(web_env),
+            body=json.dumps({"camera_index": 1}).encode(),
+        )
+        assert st_switch == 200
+        release_encode.set()
+        t_stale.join(timeout=5.0)
+    finally:
+        release_encode.set()
+        t_stale.join(timeout=3.0)
+
+    assert len(stale_result) == 1
+    assert stale_result[0][0] == 409
+    assert stale_result[0][1]["conn"].lower() == "close"
+    # Fresh session after camera switch must have zero stale encodings or baseline_yaw!
+    enr = controller.get_status()["enrollment"]
+    assert enr["active"] is True
+    assert enr["captured_count"] == 0
+    assert enr["baseline_yaw"] is None
+
+
+def test_camera_switch_open_failure_rolls_back_config_and_notifies_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2: failing camera_index switch returns 503, preserves config.json, and notifies tray."""
+    from face_lock.config import load_config
+    from face_lock.storage import save_encodings
+
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    status_notifications: list[dict[str, Any]] = []
+    config_path = tmp_path / "config.json"
+
+    def camera_factory(index: int) -> _FakeCamera:
+        return _FakeCamera(opened=(index == 0))
+
+    recognizer = _FakeRecognizer()
+    controller_holder: list[FaceLockController] = []
+
+    def on_status_change() -> None:
+        if controller_holder:
+            status_notifications.append(controller_holder[0].get_status())
+
+    controller = FaceLockController(
+        config_path=config_path,
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=recognizer,  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=camera_factory,
+        on_status_change=on_status_change,
+        annotate_preview=False,
+    )
+    controller_holder.append(controller)
+
+    server = create_web_server(controller, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    env = {
+        "port": server.bound_port,
+        "csrf": server.csrf_token,
+        "session": server.session_token,
+    }
+    port = server.bound_port
+
+    try:
+        # Persist initial working config (camera_index=0) and start enrollment.
+        st, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"tolerance": 0.52}).encode(),
+        )
+        assert st == 200
+        st, _, _ = _raw_request(
+            port, "POST", "/api/enrollment/start", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 200
+        status_notifications.clear()
+
+        # Attempt hot-switch to broken camera 5 -> 503 + Connection: close.
+        st, hdrs, _ = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"camera_index": 5}).encode(),
+        )
+        assert st == 503
+        assert hdrs.get("connection", "").lower() == "close"
+
+        # Both in-memory config and on-disk config.json MUST remain at camera_index == 0!
+        assert controller.get_public_config()["camera_index"] == 0
+        assert load_config(config_path).camera_index == 0
+        # Status listener MUST have been notified with enrolling == False (tray unstuck).
+        assert status_notifications
+        assert status_notifications[-1]["enrolling"] is False
+        assert status_notifications[-1]["state"] == "disarmed"
+
+        # Now arm monitoring on camera 0 and try switching to broken camera 5 -> 503 + rollback.
+        save_encodings([recognizer.owner_vec.copy()], path=tmp_path / "encodings.npz")
+        st, _, _ = _raw_request(
+            port, "POST", "/api/arm", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 200
+        status_notifications.clear()
+
+        st, hdrs, _ = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"camera_index": 5}).encode(),
+        )
+        assert st == 503
+        assert hdrs.get("connection", "").lower() == "close"
+        assert controller.get_public_config()["camera_index"] == 0
+        assert load_config(config_path).camera_index == 0
+        assert status_notifications
+        assert status_notifications[-1]["armed"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        controller.shutdown()

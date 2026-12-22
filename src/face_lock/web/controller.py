@@ -75,7 +75,7 @@ ENROLLMENT_CENTER_PREVIEW_TOLERANCE: float = 0.16
 ENROLLMENT_CENTER_CAPTURE_TOLERANCE: float = 0.18
 ENROLLMENT_TURN_THRESHOLD: float = 0.10
 ENROLLMENT_PREVIEW_MAX_WIDTH: int = 640
-SNAPSHOT_FILENAME_RE = re.compile(r"^intruder_\d{8}_\d{6}_\d{6}\.jpg$")
+SNAPSHOT_FILENAME_RE = re.compile(r"^intruder_\d{8}_\d{6}_\d{6}(?:_\d{3})?\.jpg$")
 MAX_BULK_DELETE_SNAPSHOTS = 200
 EVENT_HISTORY_LIMIT = 25
 
@@ -258,8 +258,11 @@ class FaceLockController:
             max_snapshots=self._config.max_snapshots,
         )
 
-        # Locks: _op_lock serializes lifecycle mutations (arm/disarm/enroll/config);
-        # _events_lock is strictly leaf-level so monitor callbacks never deadlock.
+        # Locks: _capture_lock serializes enrollment recognition/encoding calls so
+        # non-thread-safe dlib models never run concurrently; _op_lock serializes
+        # lifecycle mutations (arm/disarm/enroll/config); _events_lock is leaf-level.
+        # Strict lock ordering: _capture_lock -> _op_lock -> _events_lock.
+        self._capture_lock = threading.Lock()
         self._op_lock = threading.RLock()
         self._events_lock = threading.Lock()
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_HISTORY_LIMIT)
@@ -274,6 +277,7 @@ class FaceLockController:
         # Guided 3-pose (Center -> Slight Left -> Slight Right) enrollment state
         # (mutually exclusive with MonitorEngine so camera 0 is never double-opened).
         self._enrolling: bool = False
+        self._enrollment_gen: int = 0
         self._enrollment_grabber: _FrameGrabber | None = None
         self._enrollment_pose_vectors: dict[str, list[np.ndarray]] = {
             pose: [] for pose in ENROLLMENT_POSES
@@ -355,7 +359,7 @@ class FaceLockController:
             self._last_error = str(exc)
             return 0
 
-    def _stop_monitor_locked(self) -> None:
+    def _stop_monitor_locked(self, *, force_clear: bool = False) -> None:
         engine = self._engine
         if engine is None:
             return
@@ -365,6 +369,17 @@ class FaceLockController:
         if status.last_lock_time is not None:
             self._last_lock_time = status.last_lock_time
         engine.stop(timeout=5.0)
+        if engine.get_status().running:
+            if force_clear:
+                logger.warning(
+                    "MonitorEngine worker did not stop within timeout during shutdown."
+                )
+                self._engine = None
+                return
+            raise ControllerError(
+                "Monitor is still stopping; retry in a moment.",
+                status_code=409,
+            )
         self._engine = None
 
     def _reset_enrollment_state_locked(self) -> None:
@@ -626,10 +641,12 @@ class FaceLockController:
                 if not ok or frame is None:
                     return None
                 enrolling_frame: np.ndarray | None = frame
+                enrollment_gen: int = self._enrollment_gen
                 target_pose: str | None = self._next_target_pose_locked()
                 engine: MonitorEngine | None = None
             else:
                 enrolling_frame = None
+                enrollment_gen = -1
                 target_pose = None
                 engine = self._engine
 
@@ -668,7 +685,7 @@ class FaceLockController:
 
             if detected_count is not None:
                 with self._op_lock:
-                    if self._enrolling:
+                    if self._enrolling and self._enrollment_gen == enrollment_gen:
                         latest_baseline = self._enrollment_baseline_yaw
                         target_pose = self._next_target_pose_locked()
                         if live_yaw is not None:
@@ -787,88 +804,126 @@ class FaceLockController:
         if not isinstance(payload, Mapping):
             raise ConfigError("Configuration payload must be a JSON object.")
 
-        with self._op_lock:
-            candidate = replace(self._config)
+        notify_on_error = False
+        try:
+            with self._op_lock:
+                candidate = replace(self._config)
 
-            if "mode" in payload:
-                candidate.mode = payload["mode"]  # type: ignore[assignment]
-            if "tolerance" in payload:
-                candidate.tolerance = payload["tolerance"]
-            if "interval" in payload:
-                candidate.interval = payload["interval"]
-            if "streak_limit" in payload:
-                candidate.streak_limit = payload["streak_limit"]
-            if "shoulder_surf_streak" in payload:
-                candidate.shoulder_surf_streak = payload["shoulder_surf_streak"]
-            if "owner_grace" in payload:
-                candidate.owner_grace = payload["owner_grace"]
-            if "walk_away_seconds" in payload:
-                candidate.walk_away_seconds = payload["walk_away_seconds"]
-            if "lock_cooldown" in payload:
-                candidate.lock_cooldown = payload["lock_cooldown"]
-            if "max_snapshots" in payload:
-                candidate.max_snapshots = payload["max_snapshots"]
-            if "camera_index" in payload:
-                candidate.camera_index = payload["camera_index"]
-            if "language" in payload:
-                candidate.language = payload["language"]
+                if "mode" in payload:
+                    candidate.mode = payload["mode"]  # type: ignore[assignment]
+                if "tolerance" in payload:
+                    candidate.tolerance = payload["tolerance"]
+                if "interval" in payload:
+                    candidate.interval = payload["interval"]
+                if "streak_limit" in payload:
+                    candidate.streak_limit = payload["streak_limit"]
+                if "shoulder_surf_streak" in payload:
+                    candidate.shoulder_surf_streak = payload["shoulder_surf_streak"]
+                if "owner_grace" in payload:
+                    candidate.owner_grace = payload["owner_grace"]
+                if "walk_away_seconds" in payload:
+                    candidate.walk_away_seconds = payload["walk_away_seconds"]
+                if "lock_cooldown" in payload:
+                    candidate.lock_cooldown = payload["lock_cooldown"]
+                if "max_snapshots" in payload:
+                    candidate.max_snapshots = payload["max_snapshots"]
+                if "camera_index" in payload:
+                    candidate.camera_index = payload["camera_index"]
+                if "language" in payload:
+                    candidate.language = payload["language"]
 
-            if "tg_chat_id" in payload:
-                candidate.telegram_chat_id = payload["tg_chat_id"]
-            elif "telegram_chat_id" in payload:
-                candidate.telegram_chat_id = payload["telegram_chat_id"]
+                if "tg_chat_id" in payload:
+                    candidate.telegram_chat_id = payload["tg_chat_id"]
+                elif "telegram_chat_id" in payload:
+                    candidate.telegram_chat_id = payload["telegram_chat_id"]
 
-            # Preserve existing token unless explicitly cleared or replaced with non-empty value.
-            clear_token = payload.get("clear_tg_token")
-            if clear_token is True:
-                candidate.telegram_token = ""
-            else:
-                raw_token = payload.get("tg_token", payload.get("telegram_token"))
-                if raw_token is not None:
-                    if not isinstance(raw_token, str):
-                        raise ConfigError("tg_token must be a string.")
-                    if raw_token.strip():
-                        candidate.telegram_token = raw_token.strip()
+                # Preserve existing token unless cleared or replaced with a non-empty value.
+                clear_token = payload.get("clear_tg_token")
+                if clear_token is True:
+                    candidate.telegram_token = ""
+                else:
+                    raw_token = payload.get("tg_token", payload.get("telegram_token"))
+                    if raw_token is not None:
+                        if not isinstance(raw_token, str):
+                            raise ConfigError("tg_token must be a string.")
+                        if raw_token.strip():
+                            candidate.telegram_token = raw_token.strip()
 
-            candidate.validate()
-            prev_camera_index = self._config.camera_index
-            camera_changed = candidate.camera_index != prev_camera_index
-            save_config(candidate, self._config_path)
-            self._config = candidate
-            self._snapshot_store = SnapshotStore(
-                directory=self._snapshots_dir,
-                max_snapshots=candidate.max_snapshots,
-            )
+                candidate.validate()
+                prev_camera_index = self._config.camera_index
+                camera_changed = candidate.camera_index != prev_camera_index
+                restart_monitor_armed: bool | None = None
 
-            if camera_changed:
-                if self._enrolling:
-                    # Hot-switch enrollment camera cleanly without leaking handles.
-                    self._close_enrollment_grabber_locked()
-                    self._reset_enrollment_state_locked()
-                    try:
-                        self._enrollment_grabber = self._open_enrollment_grabber_locked(
-                            candidate.camera_index
+                if camera_changed:
+                    if self._enrolling:
+                        # Hot-switch enrollment camera BEFORE saving config.json so an
+                        # unreadable camera index never overwrites the working saved config.
+                        self._enrollment_gen += 1
+                        self._close_enrollment_grabber_locked()
+                        self._reset_enrollment_state_locked()
+                        try:
+                            self._enrollment_grabber = self._open_enrollment_grabber_locked(
+                                candidate.camera_index
+                            )
+                            self._last_error = ""
+                        except ControllerError:
+                            self._enrolling = False
+                            notify_on_error = True
+                            raise
+                    elif self._engine is not None and self._engine.get_status().running:
+                        restart_monitor_armed = (
+                            self._engine.get_status().state != EngineState.DISARMED
                         )
-                        self._last_error = ""
-                    except ControllerError:
-                        self._enrolling = False
-                        raise
-                elif self._engine is not None and self._engine.get_status().running:
-                    was_armed = self._engine.get_status().state != EngineState.DISARMED
-                    self._stop_monitor_locked()
-                    self._engine = self._create_monitor_engine_locked()
-                    self._engine.start(armed=was_armed)
-            elif self._engine is not None:
-                self._engine.update_settings(
-                    mode=candidate.mode,
-                    tolerance=candidate.tolerance,
-                    owner_grace=candidate.owner_grace,
-                    walk_away_seconds=candidate.walk_away_seconds,
-                    streak_limit=candidate.streak_limit,
-                    shoulder_surf_streak=candidate.shoulder_surf_streak,
-                    lock_cooldown=candidate.lock_cooldown,
+                        # Stop active monitor before persisting so a 409 stop-timeout leaves
+                        # self._config and config.json untouched.
+                        self._stop_monitor_locked()
+                        probe_cap: Any = None
+                        try:
+                            probe_cap = self._camera_factory(candidate.camera_index)
+                        except Exception as exc:
+                            err = f"Cannot open camera index {candidate.camera_index}: {exc}"
+                            self._last_error = err
+                            notify_on_error = True
+                            raise ControllerError(err, status_code=503) from exc
+                        if probe_cap is None or not probe_cap.isOpened():
+                            if probe_cap is not None:
+                                with contextlib.suppress(Exception):
+                                    probe_cap.release()
+                            err = (
+                                f"Cannot open camera index {candidate.camera_index}. "
+                                "Check OS camera permissions and ensure no other app is using it."
+                            )
+                            self._last_error = err
+                            notify_on_error = True
+                            raise ControllerError(err, status_code=503)
+                        with contextlib.suppress(Exception):
+                            probe_cap.release()
+
+                save_config(candidate, self._config_path)
+                self._config = candidate
+                self._snapshot_store = SnapshotStore(
+                    directory=self._snapshots_dir,
+                    max_snapshots=candidate.max_snapshots,
                 )
-                self._engine.update_notifier(self._make_notifier(candidate))
+
+                if restart_monitor_armed is not None:
+                    self._engine = self._create_monitor_engine_locked()
+                    self._engine.start(armed=restart_monitor_armed)
+                elif not camera_changed and self._engine is not None:
+                    self._engine.update_settings(
+                        mode=candidate.mode,
+                        tolerance=candidate.tolerance,
+                        owner_grace=candidate.owner_grace,
+                        walk_away_seconds=candidate.walk_away_seconds,
+                        streak_limit=candidate.streak_limit,
+                        shoulder_surf_streak=candidate.shoulder_surf_streak,
+                        lock_cooldown=candidate.lock_cooldown,
+                    )
+                    self._engine.update_notifier(self._make_notifier(candidate))
+        except ControllerError:
+            if notify_on_error:
+                self._notify_status_change()
+            raise
 
         event_msg = (
             f"Switched camera to index {candidate.camera_index}."
@@ -961,6 +1016,7 @@ class FaceLockController:
             self._enrollment_grabber = self._open_enrollment_grabber_locked(
                 self._config.camera_index
             )
+            self._enrollment_gen += 1
             self._reset_enrollment_state_locked()
             self._enrolling = True
             self._last_error = ""
@@ -972,256 +1028,267 @@ class FaceLockController:
 
     def capture_enrollment_angle(self, angle: str | None = None) -> dict[str, Any]:
         """Capture and strictly validate a single-face, landmark-verified pose sample."""
-        with self._op_lock:
-            if not self._enrolling or self._enrollment_grabber is None:
-                raise ControllerError(
-                    "Enrollment session is not active. Call /api/enrollment/start first.",
-                    status_code=409,
-                )
-            if angle is None:
-                resolved_angle = self._next_target_pose_locked()
-                if resolved_angle is None:
+        with self._capture_lock:
+            with self._op_lock:
+                if not self._enrolling or self._enrollment_grabber is None:
+                    raise ControllerError(
+                        "Enrollment session is not active. Call /api/enrollment/start first.",
+                        status_code=409,
+                    )
+                gen = self._enrollment_gen
+                if angle is None:
+                    resolved_angle = self._next_target_pose_locked()
+                    if resolved_angle is None:
+                        snap = self._enrollment_snapshot_locked()
+                        return {
+                            **snap,
+                            "status": EnrollmentStatus.OK.value,
+                            "accepted": False,
+                            "angle": None,
+                            "face_count": snap["live_face_count"] or 0,
+                            "message": "All 3 poses already captured.",
+                        }
+                else:
+                    if angle not in ENROLLMENT_POSES:
+                        raise ControllerError(
+                            f"Invalid angle {angle!r}; expected one of {ENROLLMENT_POSES}.",
+                            status_code=400,
+                        )
+                    resolved_angle = angle
+
+                ok, frame = self._enrollment_grabber.read()
+                if not ok or frame is None:
                     snap = self._enrollment_snapshot_locked()
                     return {
                         **snap,
-                        "status": EnrollmentStatus.OK.value,
+                        "status": "camera_error",
                         "accepted": False,
-                        "angle": None,
-                        "face_count": snap["live_face_count"] or 0,
-                        "message": "All 3 poses already captured.",
+                        "angle": resolved_angle,
+                        "target_pose": resolved_angle,
+                        "face_count": 0,
+                        "message": (
+                            "Camera frame not available yet — please wait a moment and retry."
+                        ),
                     }
-            else:
-                if angle not in ENROLLMENT_POSES:
-                    raise ControllerError(
-                        f"Invalid angle {angle!r}; expected one of {ENROLLMENT_POSES}.",
-                        status_code=400,
-                    )
-                resolved_angle = angle
+                baseline_yaw = self._enrollment_baseline_yaw
 
-            ok, frame = self._enrollment_grabber.read()
-            if not ok or frame is None:
-                snap = self._enrollment_snapshot_locked()
+            # Run full-resolution face detection, 68-point landmark head-yaw check,
+            # and (only when pose matches) 128-d encoding outside _op_lock while
+            # serialized under _capture_lock.
+            rgb = np.ascontiguousarray(frame[:, :, 2::-1])
+            locations = [
+                tuple(int(v) for v in box)
+                for box in self._recognizer.detect_locations_rgb(rgb)
+            ]
+            face_count = len(locations)
+
+            if face_count == 0:
+                with self._op_lock:
+                    if not self._enrolling or self._enrollment_gen != gen:
+                        raise ControllerError(
+                            "Enrollment session changed; retry capture.",
+                            status_code=409,
+                        )
+                    self._enrollment_live_face_count = 0
+                    self._enrollment_live_yaw = None
+                    self._enrollment_live_relative_yaw = None
+                    self._enrollment_live_pose = None
+                    snap = self._enrollment_snapshot_locked()
                 return {
                     **snap,
-                    "status": "camera_error",
+                    "status": EnrollmentStatus.NO_FACE.value,
                     "accepted": False,
                     "angle": resolved_angle,
                     "target_pose": resolved_angle,
                     "face_count": 0,
-                    "message": "Camera frame not available yet — please wait a moment and retry.",
+                    "message": "No face detected. Turn slightly back — keep both eyes visible.",
                 }
-            baseline_yaw = self._enrollment_baseline_yaw
 
-        # Run full-resolution face detection, 68-point landmark head-yaw check,
-        # and (only when pose matches) 128-d encoding outside _op_lock.
-        rgb = np.ascontiguousarray(frame[:, :, 2::-1])
-        locations = [
-            tuple(int(v) for v in box)
-            for box in self._recognizer.detect_locations_rgb(rgb)
-        ]
-        face_count = len(locations)
-
-        if face_count == 0:
-            with self._op_lock:
-                if not self._enrolling:
-                    raise ControllerError(
-                        "Enrollment session ended before capture completed.",
-                        status_code=409,
-                    )
-                self._enrollment_live_face_count = 0
-                self._enrollment_live_yaw = None
-                self._enrollment_live_relative_yaw = None
-                self._enrollment_live_pose = None
-                snap = self._enrollment_snapshot_locked()
-            return {
-                **snap,
-                "status": EnrollmentStatus.NO_FACE.value,
-                "accepted": False,
-                "angle": resolved_angle,
-                "target_pose": resolved_angle,
-                "face_count": 0,
-                "message": "No face detected. Turn slightly back — keep both eyes visible.",
-            }
-
-        if face_count > 1:
-            with self._op_lock:
-                if not self._enrolling:
-                    raise ControllerError(
-                        "Enrollment session ended before capture completed.",
-                        status_code=409,
-                    )
-                self._enrollment_live_face_count = face_count
-                self._enrollment_live_yaw = None
-                self._enrollment_live_relative_yaw = None
-                self._enrollment_live_pose = None
-                snap = self._enrollment_snapshot_locked()
-            return {
-                **snap,
-                "status": EnrollmentStatus.MULTIPLE_FACES.value,
-                "accepted": False,
-                "angle": resolved_angle,
-                "target_pose": resolved_angle,
-                "face_count": face_count,
-                "message": (
-                    f"Detected {face_count} faces — bystanders are rejected during enrollment. "
-                    "Ensure only your face is visible."
-                ),
-            }
-
-        try:
-            landmarks_list = self._recognizer.detect_landmarks_rgb(
-                rgb, face_locations=locations, model="large"
-            )
-        except Exception:
-            landmarks_list = []
-
-        yaw = estimate_head_yaw(landmarks_list[0], mirrored=False) if landmarks_list else None
-        if yaw is None:
-            with self._op_lock:
-                if not self._enrolling:
-                    raise ControllerError(
-                        "Enrollment session ended before capture completed.",
-                        status_code=409,
-                    )
-                self._enrollment_live_face_count = 1
-                self._enrollment_live_yaw = None
-                self._enrollment_live_relative_yaw = None
-                self._enrollment_live_pose = None
-                snap = self._enrollment_snapshot_locked()
-            return {
-                **snap,
-                "status": EnrollmentStatus.WRONG_POSE.value,
-                "accepted": False,
-                "angle": resolved_angle,
-                "target_pose": resolved_angle,
-                "live_pose": None,
-                "live_yaw": None,
-                "live_relative_yaw": None,
-                "face_count": 1,
-                "message": "Could not measure head pose — keep your face well-lit and centered.",
-            }
-
-        effective_baseline = 0.0 if baseline_yaw is None else baseline_yaw
-        relative_yaw = yaw - effective_baseline
-        if resolved_angle == "center":
-            live_pose = classify_pose(
-                yaw,
-                baseline_yaw=None,
-                center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
-                turn_threshold=ENROLLMENT_TURN_THRESHOLD,
-            )
-            pose_matches = abs(yaw) <= ENROLLMENT_CENTER_CAPTURE_TOLERANCE
-            wrong_pose_msg = "Look straight ahead at the camera."
-        elif resolved_angle == "left":
-            live_pose = classify_pose(
-                yaw,
-                baseline_yaw=effective_baseline,
-                center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
-                turn_threshold=ENROLLMENT_TURN_THRESHOLD,
-            )
-            pose_matches = relative_yaw <= -ENROLLMENT_TURN_THRESHOLD
-            wrong_pose_msg = "Slowly turn slightly left."
-        else:
-            live_pose = classify_pose(
-                yaw,
-                baseline_yaw=effective_baseline,
-                center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
-                turn_threshold=ENROLLMENT_TURN_THRESHOLD,
-            )
-            pose_matches = relative_yaw >= ENROLLMENT_TURN_THRESHOLD
-            wrong_pose_msg = "Slowly turn slightly right."
-
-        if not pose_matches:
-            with self._op_lock:
-                if not self._enrolling:
-                    raise ControllerError(
-                        "Enrollment session ended before capture completed.",
-                        status_code=409,
-                    )
-                self._enrollment_live_face_count = 1
-                self._enrollment_live_yaw = yaw
-                self._enrollment_live_relative_yaw = relative_yaw
-                self._enrollment_live_pose = live_pose
-                snap = self._enrollment_snapshot_locked()
-            return {
-                **snap,
-                "status": EnrollmentStatus.WRONG_POSE.value,
-                "accepted": False,
-                "angle": resolved_angle,
-                "target_pose": resolved_angle,
-                "live_pose": live_pose,
-                "live_yaw": round(yaw, 4),
-                "live_relative_yaw": round(relative_yaw, 4),
-                "face_count": 1,
-                "message": wrong_pose_msg,
-            }
-
-        encodings = self._recognizer.encode_faces_rgb(rgb, locations)
-        vec: np.ndarray | None = None
-        if len(encodings) == 1:
-            candidate_vec = np.asarray(encodings[0], dtype=np.float64)
-            if candidate_vec.shape == (ENCODING_DIM,) and bool(np.all(np.isfinite(candidate_vec))):
-                vec = candidate_vec
-
-        with self._op_lock:
-            if not self._enrolling:
-                raise ControllerError(
-                    "Enrollment session ended before capture completed.",
-                    status_code=409,
-                )
-            if vec is None:
-                self._enrollment_live_face_count = 1
-                self._enrollment_live_yaw = yaw
-                self._enrollment_live_relative_yaw = relative_yaw
-                self._enrollment_live_pose = live_pose
-                snap = self._enrollment_snapshot_locked()
+            if face_count > 1:
+                with self._op_lock:
+                    if not self._enrolling or self._enrollment_gen != gen:
+                        raise ControllerError(
+                            "Enrollment session changed; retry capture.",
+                            status_code=409,
+                        )
+                    self._enrollment_live_face_count = face_count
+                    self._enrollment_live_yaw = None
+                    self._enrollment_live_relative_yaw = None
+                    self._enrollment_live_pose = None
+                    snap = self._enrollment_snapshot_locked()
                 return {
                     **snap,
-                    "status": EnrollmentStatus.ENCODING_FAILED.value,
+                    "status": EnrollmentStatus.MULTIPLE_FACES.value,
                     "accepted": False,
                     "angle": resolved_angle,
                     "target_pose": resolved_angle,
-                    "face_count": 1,
-                    "message": "Could not extract a clean face encoding — hold still and retry.",
+                    "face_count": face_count,
+                    "message": (
+                        f"Detected {face_count} faces — bystanders are rejected during enrollment. "
+                        "Ensure only your face is visible."
+                    ),
                 }
 
-            bucket = self._enrollment_pose_vectors[resolved_angle]
-            if len(bucket) < ENROLLMENT_SAMPLES_PER_POSE:
-                bucket.append(vec)
-                if resolved_angle == "center":
-                    self._enrollment_center_yaws.append(yaw)
-                    self._enrollment_baseline_yaw = sum(self._enrollment_center_yaws) / len(
-                        self._enrollment_center_yaws
-                    )
-            else:
-                bucket[-1] = vec
-                if resolved_angle == "center" and self._enrollment_center_yaws:
-                    self._enrollment_center_yaws[-1] = yaw
-                    self._enrollment_baseline_yaw = sum(self._enrollment_center_yaws) / len(
-                        self._enrollment_center_yaws
-                    )
+            try:
+                landmarks_list = self._recognizer.detect_landmarks_rgb(
+                    rgb, face_locations=locations, model="large"
+                )
+            except Exception:
+                landmarks_list = []
 
-            updated_baseline = (
-                0.0 if self._enrollment_baseline_yaw is None else self._enrollment_baseline_yaw
-            )
-            self._enrollment_live_face_count = 1
-            self._enrollment_live_yaw = yaw
-            self._enrollment_live_relative_yaw = yaw - updated_baseline
-            self._enrollment_live_pose = classify_pose(
-                yaw,
-                baseline_yaw=self._enrollment_baseline_yaw,
-                center_tolerance=ENROLLMENT_CENTER_PREVIEW_TOLERANCE,
-                turn_threshold=ENROLLMENT_TURN_THRESHOLD,
-            )
-            snap = self._enrollment_snapshot_locked()
-            return {
-                **snap,
-                "status": EnrollmentStatus.OK.value,
-                "accepted": True,
-                "angle": resolved_angle,
-                "face_count": 1,
-                "message": "Face captured.",
-            }
+            yaw = estimate_head_yaw(landmarks_list[0], mirrored=False) if landmarks_list else None
+            if yaw is None:
+                with self._op_lock:
+                    if not self._enrolling or self._enrollment_gen != gen:
+                        raise ControllerError(
+                            "Enrollment session changed; retry capture.",
+                            status_code=409,
+                        )
+                    self._enrollment_live_face_count = 1
+                    self._enrollment_live_yaw = None
+                    self._enrollment_live_relative_yaw = None
+                    self._enrollment_live_pose = None
+                    snap = self._enrollment_snapshot_locked()
+                return {
+                    **snap,
+                    "status": EnrollmentStatus.WRONG_POSE.value,
+                    "accepted": False,
+                    "angle": resolved_angle,
+                    "target_pose": resolved_angle,
+                    "live_pose": None,
+                    "live_yaw": None,
+                    "live_relative_yaw": None,
+                    "face_count": 1,
+                    "message": (
+                        "Could not measure head pose — keep your face well-lit and centered."
+                    ),
+                }
+
+            effective_baseline = 0.0 if baseline_yaw is None else baseline_yaw
+            relative_yaw = yaw - effective_baseline
+            if resolved_angle == "center":
+                live_pose = classify_pose(
+                    yaw,
+                    baseline_yaw=None,
+                    center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
+                    turn_threshold=ENROLLMENT_TURN_THRESHOLD,
+                )
+                pose_matches = abs(yaw) <= ENROLLMENT_CENTER_CAPTURE_TOLERANCE
+                wrong_pose_msg = "Look straight ahead at the camera."
+            elif resolved_angle == "left":
+                live_pose = classify_pose(
+                    yaw,
+                    baseline_yaw=effective_baseline,
+                    center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
+                    turn_threshold=ENROLLMENT_TURN_THRESHOLD,
+                )
+                pose_matches = relative_yaw <= -ENROLLMENT_TURN_THRESHOLD
+                wrong_pose_msg = "Slowly turn slightly left."
+            else:
+                live_pose = classify_pose(
+                    yaw,
+                    baseline_yaw=effective_baseline,
+                    center_tolerance=ENROLLMENT_CENTER_CAPTURE_TOLERANCE,
+                    turn_threshold=ENROLLMENT_TURN_THRESHOLD,
+                )
+                pose_matches = relative_yaw >= ENROLLMENT_TURN_THRESHOLD
+                wrong_pose_msg = "Slowly turn slightly right."
+
+            if not pose_matches:
+                with self._op_lock:
+                    if not self._enrolling or self._enrollment_gen != gen:
+                        raise ControllerError(
+                            "Enrollment session changed; retry capture.",
+                            status_code=409,
+                        )
+                    self._enrollment_live_face_count = 1
+                    self._enrollment_live_yaw = yaw
+                    self._enrollment_live_relative_yaw = relative_yaw
+                    self._enrollment_live_pose = live_pose
+                    snap = self._enrollment_snapshot_locked()
+                return {
+                    **snap,
+                    "status": EnrollmentStatus.WRONG_POSE.value,
+                    "accepted": False,
+                    "angle": resolved_angle,
+                    "target_pose": resolved_angle,
+                    "live_pose": live_pose,
+                    "live_yaw": round(yaw, 4),
+                    "live_relative_yaw": round(relative_yaw, 4),
+                    "face_count": 1,
+                    "message": wrong_pose_msg,
+                }
+
+            encodings = self._recognizer.encode_faces_rgb(rgb, locations)
+            vec: np.ndarray | None = None
+            if len(encodings) == 1:
+                candidate_vec = np.asarray(encodings[0], dtype=np.float64)
+                if candidate_vec.shape == (ENCODING_DIM,) and bool(
+                    np.all(np.isfinite(candidate_vec))
+                ):
+                    vec = candidate_vec
+
+            with self._op_lock:
+                if not self._enrolling or self._enrollment_gen != gen:
+                    raise ControllerError(
+                        "Enrollment session changed; retry capture.",
+                        status_code=409,
+                    )
+                if vec is None:
+                    self._enrollment_live_face_count = 1
+                    self._enrollment_live_yaw = yaw
+                    self._enrollment_live_relative_yaw = relative_yaw
+                    self._enrollment_live_pose = live_pose
+                    snap = self._enrollment_snapshot_locked()
+                    return {
+                        **snap,
+                        "status": EnrollmentStatus.ENCODING_FAILED.value,
+                        "accepted": False,
+                        "angle": resolved_angle,
+                        "target_pose": resolved_angle,
+                        "face_count": 1,
+                        "message": (
+                            "Could not extract a clean face encoding — hold still and retry."
+                        ),
+                    }
+
+                bucket = self._enrollment_pose_vectors[resolved_angle]
+                if len(bucket) < ENROLLMENT_SAMPLES_PER_POSE:
+                    bucket.append(vec)
+                    if resolved_angle == "center":
+                        self._enrollment_center_yaws.append(yaw)
+                        self._enrollment_baseline_yaw = sum(self._enrollment_center_yaws) / len(
+                            self._enrollment_center_yaws
+                        )
+                else:
+                    bucket[-1] = vec
+                    if resolved_angle == "center" and self._enrollment_center_yaws:
+                        self._enrollment_center_yaws[-1] = yaw
+                        self._enrollment_baseline_yaw = sum(self._enrollment_center_yaws) / len(
+                            self._enrollment_center_yaws
+                        )
+
+                updated_baseline = (
+                    0.0 if self._enrollment_baseline_yaw is None else self._enrollment_baseline_yaw
+                )
+                self._enrollment_live_face_count = 1
+                self._enrollment_live_yaw = yaw
+                self._enrollment_live_relative_yaw = yaw - updated_baseline
+                self._enrollment_live_pose = classify_pose(
+                    yaw,
+                    baseline_yaw=self._enrollment_baseline_yaw,
+                    center_tolerance=ENROLLMENT_CENTER_PREVIEW_TOLERANCE,
+                    turn_threshold=ENROLLMENT_TURN_THRESHOLD,
+                )
+                snap = self._enrollment_snapshot_locked()
+                return {
+                    **snap,
+                    "status": EnrollmentStatus.OK.value,
+                    "accepted": True,
+                    "angle": resolved_angle,
+                    "face_count": 1,
+                    "message": "Face captured.",
+                }
 
     def complete_enrollment(self) -> dict[str, Any]:
         """Atomically save all 3-pose encodings to ``.npz`` and hot-reload immediately."""
@@ -1245,6 +1312,7 @@ class FaceLockController:
                 all_vectors.extend(self._enrollment_pose_vectors[pose])
 
             save_encodings(all_vectors, path=self._encodings_path)
+            self._enrollment_gen += 1
             self._close_enrollment_grabber_locked()
             self._enrolling = False
             self._reset_enrollment_state_locked()
@@ -1265,6 +1333,7 @@ class FaceLockController:
     def cancel_enrollment(self) -> dict[str, Any]:
         """Abort enrollment and release the camera cleanly."""
         with self._op_lock:
+            self._enrollment_gen += 1
             self._close_enrollment_grabber_locked()
             self._enrolling = False
             self._reset_enrollment_state_locked()
@@ -1276,6 +1345,7 @@ class FaceLockController:
         """Disarm monitoring, cancel enrollment, and delete saved ``.npz`` encodings."""
         with self._op_lock:
             self._stop_monitor_locked()
+            self._enrollment_gen += 1
             self._close_enrollment_grabber_locked()
             self._enrolling = False
             self._reset_enrollment_state_locked()
@@ -1456,10 +1526,11 @@ class FaceLockController:
     def shutdown(self) -> None:
         """Release all camera resources and stop background monitoring cleanly."""
         with self._op_lock:
+            self._enrollment_gen += 1
             self._close_enrollment_grabber_locked()
             self._enrolling = False
             self._reset_enrollment_state_locked()
-            self._stop_monitor_locked()
+            self._stop_monitor_locked(force_clear=True)
 
 
 __all__ = [
