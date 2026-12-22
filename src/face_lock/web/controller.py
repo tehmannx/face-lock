@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 
+from face_lock.camera import list_cameras
 from face_lock.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_ENCODINGS_PATH,
@@ -263,6 +264,7 @@ class FaceLockController:
 
         self._known_encodings: np.ndarray | None = None
         self._engine: MonitorEngine | None = None
+        self._cameras_cache: list[dict[str, Any]] | None = None
         self._last_error: str = self._locker_error
         self._last_lock_reason: str | None = None
         self._last_lock_time: float | None = None
@@ -419,6 +421,64 @@ class FaceLockController:
             "required_count": ENROLLMENT_TARGET_SAMPLES,
             "all_captured": all_captured,
         }
+
+    def _active_camera_info_locked(self) -> tuple[int | None, tuple[int, int] | None]:
+        """Return ``(camera_index, resolution)`` if a camera is currently held open."""
+        if self._enrolling and self._enrollment_grabber is not None:
+            return self._config.camera_index, self._enrollment_grabber.get_resolution()
+        if self._engine is not None:
+            info = self._engine.get_active_camera_info()
+            if info is not None:
+                return info
+        return None, None
+
+    def get_cameras(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return cached or freshly probed cameras without double-opening the active camera."""
+        with self._op_lock:
+            selected_index = self._config.camera_index
+            if not refresh and self._cameras_cache is not None:
+                return {
+                    "cameras": [dict(cam) for cam in self._cameras_cache],
+                    "selected_index": selected_index,
+                }
+            active_index, active_resolution = self._active_camera_info_locked()
+
+        # Probe hardware outside _op_lock so USB driver latency never stalls /api/status.
+        detected = list_cameras(
+            active_index=active_index,
+            active_resolution=active_resolution,
+            opener=self._camera_factory,
+        )
+
+        with self._op_lock:
+            self._cameras_cache = [dict(cam) for cam in detected]
+            return {
+                "cameras": [dict(cam) for cam in detected],
+                "selected_index": self._config.camera_index,
+            }
+
+    def _open_enrollment_grabber_locked(self, camera_index: int) -> _FrameGrabber:
+        try:
+            cap = self._camera_factory(camera_index)
+        except Exception as exc:
+            err = f"Cannot open camera index {camera_index}: {exc}"
+            self._last_error = err
+            raise ControllerError(err, status_code=503) from exc
+
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+            err = (
+                f"Cannot open camera index {camera_index}. "
+                "Check OS camera permissions and ensure no other app is using it."
+            )
+            self._last_error = err
+            raise ControllerError(err, status_code=503)
+
+        grabber = _FrameGrabber(cap)
+        grabber.wait_ready(timeout=1.5)
+        return grabber
 
     def _close_enrollment_grabber_locked(self) -> None:
         grabber = self._enrollment_grabber
@@ -767,6 +827,8 @@ class FaceLockController:
                         candidate.telegram_token = raw_token.strip()
 
             candidate.validate()
+            prev_camera_index = self._config.camera_index
+            camera_changed = candidate.camera_index != prev_camera_index
             save_config(candidate, self._config_path)
             self._config = candidate
             self._snapshot_store = SnapshotStore(
@@ -774,7 +836,25 @@ class FaceLockController:
                 max_snapshots=candidate.max_snapshots,
             )
 
-            if self._engine is not None:
+            if camera_changed:
+                if self._enrolling:
+                    # Hot-switch enrollment camera cleanly without leaking handles.
+                    self._close_enrollment_grabber_locked()
+                    self._reset_enrollment_state_locked()
+                    try:
+                        self._enrollment_grabber = self._open_enrollment_grabber_locked(
+                            candidate.camera_index
+                        )
+                        self._last_error = ""
+                    except ControllerError:
+                        self._enrolling = False
+                        raise
+                elif self._engine is not None and self._engine.get_status().running:
+                    was_armed = self._engine.get_status().state != EngineState.DISARMED
+                    self._stop_monitor_locked()
+                    self._engine = self._create_monitor_engine_locked()
+                    self._engine.start(armed=was_armed)
+            elif self._engine is not None:
                 self._engine.update_settings(
                     mode=candidate.mode,
                     tolerance=candidate.tolerance,
@@ -786,7 +866,12 @@ class FaceLockController:
                 )
                 self._engine.update_notifier(self._make_notifier(candidate))
 
-        self._record_event("config_updated", f"Settings saved (mode: {candidate.mode.value}).")
+        event_msg = (
+            f"Switched camera to index {candidate.camera_index}."
+            if camera_changed
+            else f"Settings saved (mode: {candidate.mode.value})."
+        )
+        self._record_event("config_updated", event_msg)
         self._notify_status_change()
         return self.get_public_config()
 
@@ -865,31 +950,13 @@ class FaceLockController:
                 self._last_error = str(exc)
                 raise ControllerError(str(exc), status_code=500) from exc
 
-            # Release monitor camera first so camera 0 is NEVER double-opened.
+            # Release monitor camera first so camera is NEVER double-opened.
             self._stop_monitor_locked()
             self._close_enrollment_grabber_locked()
 
-            try:
-                cap = self._camera_factory(self._config.camera_index)
-            except Exception as exc:
-                err = f"Cannot open camera index {self._config.camera_index}: {exc}"
-                self._last_error = err
-                raise ControllerError(err, status_code=503) from exc
-
-            if cap is None or not cap.isOpened():
-                if cap is not None:
-                    with contextlib.suppress(Exception):
-                        cap.release()
-                err = (
-                    f"Cannot open camera index {self._config.camera_index}. "
-                    "Check OS camera permissions and ensure no other app is using it."
-                )
-                self._last_error = err
-                raise ControllerError(err, status_code=503)
-
-            grabber = _FrameGrabber(cap)
-            grabber.wait_ready(timeout=1.5)
-            self._enrollment_grabber = grabber
+            self._enrollment_grabber = self._open_enrollment_grabber_locked(
+                self._config.camera_index
+            )
             self._reset_enrollment_state_locked()
             self._enrolling = True
             self._last_error = ""

@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from face_lock.camera import open_camera
 from face_lock.config import AppConfig, ConfigError
 from face_lock.i18n import resolve_language
 from face_lock.lockers import LockResult, ScreenLocker, get_screen_locker
@@ -47,6 +48,7 @@ class _FrameGrabber:
     def __init__(self, cap: Any, *, stale_failure_threshold: int = 5) -> None:
         self._cap = cap
         self._frame: np.ndarray | None = None
+        self._resolution: tuple[int, int] | None = None
         self._lock = threading.Lock()
         self._running = True
         self._stale_failure_threshold = max(1, stale_failure_threshold)
@@ -68,9 +70,16 @@ class _FrameGrabber:
                     ret, frame = False, None
 
                 if ret and frame is not None:
+                    res: tuple[int, int] | None = None
+                    if hasattr(frame, "shape") and len(frame.shape) >= 2:
+                        h, w = int(frame.shape[0]), int(frame.shape[1])
+                        if w > 0 and h > 0:
+                            res = (w, h)
                     with self._lock:
                         self._consecutive_failures = 0
                         self._frame = frame
+                        if res is not None:
+                            self._resolution = res
                     self._ready_event.set()
                 else:
                     with self._lock:
@@ -93,6 +102,10 @@ class _FrameGrabber:
             if self._frame is None:
                 return False, None
             return True, self._frame.copy()
+
+    def get_resolution(self) -> tuple[int, int] | None:
+        with self._lock:
+            return self._resolution
 
     def stop(self) -> None:
         self._running = False
@@ -154,9 +167,7 @@ UnlockWaiter = Callable[[threading.Event], bool]
 
 
 def _default_camera_factory(camera_index: int) -> Any:
-    import cv2
-
-    return cv2.VideoCapture(camera_index)
+    return open_camera(camera_index)
 
 
 def _draw_preview_overlay(
@@ -539,6 +550,22 @@ class MonitorEngine:
             if self._latest_frame is None:
                 return None, ()
             return self._latest_frame.copy(), self._latest_detections
+
+    def get_active_camera_info(self) -> tuple[int, tuple[int, int] | None] | None:
+        """Return ``(camera_index, resolution)`` while the monitor holds a camera open."""
+        with self._lock:
+            if not self._running or self._paused_for_lock:
+                return None
+            res: tuple[int, int] | None = None
+            if (
+                self._latest_frame is not None
+                and hasattr(self._latest_frame, "shape")
+                and len(self._latest_frame.shape) >= 2
+            ):
+                h, w = int(self._latest_frame.shape[0]), int(self._latest_frame.shape[1])
+                if w > 0 and h > 0:
+                    res = (w, h)
+            return self._config.camera_index, res
 
     @property
     def last_owner_seen(self) -> float | None:

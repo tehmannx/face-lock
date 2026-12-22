@@ -812,3 +812,140 @@ def test_intruder_guard_full_res_owner_rescue_aborts_lock_and_refreshes_owner_gr
         assert surf_engine.get_status().last_lock_reason == "shoulder_surf"
     finally:
         surf_engine.stop()
+
+
+def test_monitor_clahe_full_res_rescue_aborts_intruder_guard_while_shoulder_surf_locks(
+    tmp_path: Path,
+) -> None:
+    """Real FaceRecognizer CLAHE rescue aborts backlit INTRUDER_GUARD lock & keeps snapshots raw."""
+    from face_lock.recognizer import FaceRecognizer
+
+    now_value = [250.0]
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+
+    # Backlit low-contrast 100x100 frame.
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    backlit_frame = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+    phone_box = (5, 35, 35, 5)
+    owner_box = (55, 95, 95, 55)
+
+    class _BacklitCam:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, backlit_frame.copy()
+
+        def release(self) -> None:
+            self.released = True
+
+    class _FullResOnlyClaheBackend:
+        """Downscaled frame misses owner; full-res CLAHE rescues owner."""
+
+        def face_locations(self, rgb, model="hog"):
+            # Downscaled (50x50) -> only sees unknown phone face even after CLAHE.
+            if rgb.shape[0] < 80:
+                return [(2, 18, 18, 2)]
+            # Full-res (100x100): raw misses owner; CLAHE-enhanced sees owner too!
+            if float(rgb.std()) <= 8.0:
+                return [phone_box]
+            return [phone_box, owner_box]
+
+        def face_encodings(self, rgb, locations):
+            return [owner_vec if loc == owner_box else intruder_vec for loc in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    cancelled: list[MonitorEvent] = []
+    lock_calls: list[str] = []
+    alert_calls: list[str] = []
+
+    class _SpyLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            lock_calls.append("lock")
+            return LockResult(success=True, locker="mock", method="test")
+
+        def is_screen_locked(self) -> bool | None:
+            return False
+
+    class _SpyNotifier:
+        is_configured = True
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            alert_calls.append(reason)
+            return NotificationResult(sent=True)
+
+    rec = FaceRecognizer(backend=_FullResOnlyClaheBackend(), detect_scale=0.5)
+    snaps = SnapshotStore(tmp_path / "snaps")
+    engine = MonitorEngine(
+        known,
+        AppConfig(mode=GuardMode.INTRUDER_GUARD, streak_limit=1, owner_grace=5.0, interval=0.01),
+        recognizer=rec,
+        locker=_SpyLocker(),
+        snapshot_store=snaps,
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        clock=lambda: now_value[0],
+        camera_factory=lambda _: _BacklitCam(),
+        on_event=lambda ev: cancelled.append(ev) if ev.kind == "lock_cancelled" else None,
+        annotate_preview=False,
+    )
+    engine.start(armed=True)
+    try:
+        assert _wait_until(lambda: len(cancelled) >= 1)
+        assert cancelled[0].details.get("owner_recognized") is True
+        assert engine.last_owner_seen == 250.0
+    finally:
+        engine.stop()
+
+    assert lock_calls == []
+    assert alert_calls == []
+    assert snaps.list_snapshots() == []
+
+    # SHOULDER_SURF must STILL lock and save the unenhanced raw frame!
+    surf_locked = threading.Event()
+    saved_frames: list[np.ndarray] = []
+
+    class _RawCaptureStore(SnapshotStore):
+        def save_frame(self, frame, *, now=None, encoder=None) -> Path:
+            saved_frames.append(frame.copy())
+            return self.save_jpeg_bytes(b"\xff\xd8RAW\xff\xd9", now=now)
+
+    class _SurfLocker(_SpyLocker):
+        def lock(self) -> LockResult:
+            surf_locked.set()
+            return super().lock()
+
+    surf_engine = MonitorEngine(
+        known,
+        AppConfig(
+            mode=GuardMode.SHOULDER_SURF,
+            shoulder_surf_streak=1,
+            interval=0.01,
+            lock_cooldown=60.0,
+        ),
+        recognizer=rec,
+        locker=_SurfLocker(),
+        snapshot_store=_RawCaptureStore(tmp_path / "surf_snaps"),
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
+        camera_factory=lambda _: _BacklitCam(),
+        unlock_waiter=lambda stop_ev: not stop_ev.wait(0.2),
+        annotate_preview=False,
+    )
+    surf_engine.start(armed=True)
+    try:
+        assert surf_locked.wait(timeout=3.0)
+    finally:
+        surf_engine.stop()
+
+    assert len(saved_frames) == 1
+    np.testing.assert_array_equal(saved_frames[0], backlit_frame)

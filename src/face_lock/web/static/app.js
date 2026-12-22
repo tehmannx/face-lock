@@ -45,6 +45,13 @@
   const tgManualOpen = { onboarding: false, settings: false };
   let tgDetectedMeta = { chatId: "", chatLabel: "" };
 
+  // Camera selector state
+  let availableCameras = [];
+  let camerasLoaded = false;
+  let camerasFetchInFlight = false;
+  let cameraSwitchInFlight = false;
+  let onboardingCameraFailed = false;
+
   // Onboarding & Scan state
   let inOnboardingStep2 = false;
   let onboardingCameraStarted = false;
@@ -70,6 +77,8 @@
   const onboardScanPrompt = document.getElementById("onboard-scan-prompt");
   const onboardScanSub = document.getElementById("onboard-scan-sub");
   const onboardFaceBadge = document.getElementById("onboard-face-badge");
+  const onboardCameraBar = document.getElementById("onboard-camera-bar");
+  const onboardCameraSelect = document.getElementById("onboard-camera-select");
   const onboardPreviewWrap = document.getElementById("onboard-preview-wrap");
   const onboardPreviewImg = document.getElementById("onboard-preview-img");
   const onboardPreviewPlaceholder = document.getElementById("onboard-preview-placeholder");
@@ -152,6 +161,10 @@
   const clearTgBtn = document.getElementById("clear-tg-btn");
   const testTgBtn = document.getElementById("test-tg-btn");
   const tgTestFeedback = document.getElementById("tg-test-feedback");
+
+  const settingsCameraSelect = document.getElementById("settings-camera-select");
+  const refreshCamerasBtn = document.getElementById("refresh-cameras-btn");
+  const settingsCameraFeedback = document.getElementById("settings-camera-feedback");
 
   const profileSummary = document.getElementById("profile-summary");
   const profileCountPill = document.getElementById("profile-count-pill");
@@ -265,6 +278,10 @@
     }
     syncTelegramUI("onboarding");
     syncTelegramUI("settings");
+    renderCameraSelectors();
+    if (camerasFetchInFlight && refreshCamerasBtn) {
+      refreshCamerasBtn.textContent = t("camera.refreshing");
+    }
     if (tgDetectActiveContext) {
       const activeUi = getTelegramUI(tgDetectActiveContext);
       if (tgDetectPhase === "checking") {
@@ -406,6 +423,210 @@
     });
     if (tabName === "snapshots") {
       refreshSnapshots();
+    } else if (tabName === "settings" && !camerasLoaded) {
+      fetchCameras(false, false);
+    }
+  }
+
+  // ================================================================
+  // Multi-Camera Selector Helpers
+  // ================================================================
+
+  function formatCameraOptionLabel(cam) {
+    const rawName = cam && typeof cam.name === "string" ? cam.name : "";
+    const genericMatch = /^Camera (\d+)(.*)$/.exec(rawName);
+    if (genericMatch) {
+      return t("camera.default_name", { n: Number(genericMatch[1]) }) + (genericMatch[2] || "");
+    }
+    if (rawName) {
+      return rawName;
+    }
+    const idx = cam && typeof cam.index === "number" ? cam.index : 0;
+    return t("camera.default_name", { n: idx + 1 });
+  }
+
+  function populateCameraSelect(selectEl, cameras, selectedIndex) {
+    if (!selectEl) {
+      return;
+    }
+    selectEl.textContent = "";
+    if (!cameras.length) {
+      const opt = document.createElement("option");
+      if (camerasLoaded) {
+        opt.value = "";
+        opt.disabled = true;
+        opt.textContent = t("camera.none_found");
+      } else {
+        opt.value = String(selectedIndex);
+        opt.textContent = t("camera.default_name", { n: selectedIndex + 1 });
+      }
+      selectEl.appendChild(opt);
+      return;
+    }
+
+    let hasSelected = false;
+    cameras.forEach(function (cam) {
+      const opt = document.createElement("option");
+      opt.value = String(cam.index);
+      opt.textContent = formatCameraOptionLabel(cam);
+      if (cam.index === selectedIndex) {
+        hasSelected = true;
+      }
+      selectEl.appendChild(opt);
+    });
+
+    if (!hasSelected) {
+      const fallback = document.createElement("option");
+      fallback.value = String(selectedIndex);
+      fallback.textContent = t("camera.default_name", { n: selectedIndex + 1 });
+      selectEl.appendChild(fallback);
+    }
+    selectEl.value = String(selectedIndex);
+  }
+
+  function renderCameraSelectors() {
+    const selectedIndex =
+      currentConfig && typeof currentConfig.camera_index === "number"
+        ? currentConfig.camera_index
+        : 0;
+    populateCameraSelect(onboardCameraSelect, availableCameras, selectedIndex);
+    populateCameraSelect(settingsCameraSelect, availableCameras, selectedIndex);
+
+    if (onboardCameraBar) {
+      const showOnboardBar = availableCameras.length > 1 || onboardingCameraFailed;
+      onboardCameraBar.classList.toggle("hidden", !showOnboardBar);
+    }
+  }
+
+  async function fetchCameras(refresh, showResultToast) {
+    if (camerasFetchInFlight) {
+      return;
+    }
+    camerasFetchInFlight = true;
+    if (refresh && refreshCamerasBtn) {
+      refreshCamerasBtn.disabled = true;
+      refreshCamerasBtn.textContent = t("camera.refreshing");
+    }
+    if (refresh && settingsCameraFeedback) {
+      settingsCameraFeedback.textContent = "";
+      settingsCameraFeedback.className = "feedback-text";
+    }
+    try {
+      const url = refresh ? "/api/cameras?refresh=1" : "/api/cameras";
+      const data = await apiRequest("GET", url);
+      availableCameras = Array.isArray(data.cameras) ? data.cameras : [];
+      camerasLoaded = true;
+      if (typeof data.selected_index === "number" && currentConfig) {
+        currentConfig.camera_index = data.selected_index;
+      }
+      renderCameraSelectors();
+      if (showResultToast) {
+        showToast(t("camera.refreshed_toast", { count: availableCameras.length }), false);
+      }
+    } catch (err) {
+      if (showResultToast) {
+        showToast(t("camera.switch_error", { error: err.message }), true);
+      }
+    } finally {
+      camerasFetchInFlight = false;
+      if (refreshCamerasBtn) {
+        refreshCamerasBtn.disabled = cameraSwitchInFlight;
+        refreshCamerasBtn.textContent = t("camera.refresh");
+      }
+    }
+  }
+
+  async function handleCameraSwitch(selectEl, source) {
+    if (cameraSwitchInFlight || !selectEl) {
+      return;
+    }
+    const rawVal = selectEl.value;
+    if (rawVal === "") {
+      return;
+    }
+    const nextIndex = Number(rawVal);
+    if (!Number.isInteger(nextIndex) || nextIndex < 0 || nextIndex > 15) {
+      return;
+    }
+
+    cameraSwitchInFlight = true;
+    if (onboardCameraSelect) {
+      onboardCameraSelect.disabled = true;
+    }
+    if (settingsCameraSelect) {
+      settingsCameraSelect.disabled = true;
+    }
+    if (refreshCamerasBtn) {
+      refreshCamerasBtn.disabled = true;
+    }
+
+    if (source === "onboarding") {
+      if (scanRunning) {
+        scanAbort = true;
+        scanRunning = false;
+      }
+      const ui = getScanUI("onboarding");
+      resetPoseGauge(ui);
+      setPoseHeadline(ui, "idle");
+      ui.startBtn.disabled = false;
+      ui.startBtn.textContent = t("onboarding.start_scan");
+      onboardPreviewImg.classList.add("hidden");
+      onboardPreviewPlaceholder.classList.remove("hidden");
+      ui.badgeEl.textContent = t("camera.switching");
+      ui.badgeEl.className = "face-badge badge-neutral";
+    } else if (settingsCameraFeedback) {
+      settingsCameraFeedback.textContent = t("camera.switching");
+      settingsCameraFeedback.className = "feedback-text";
+    }
+
+    try {
+      const cfg = await apiRequest("POST", "/api/settings", { camera_index: nextIndex });
+      applyConfigToForm(cfg);
+      if (source === "onboarding" && (!currentStatus || !currentStatus.enrolling)) {
+        await apiRequest("POST", "/api/enrollment/start", {});
+      }
+      onboardingCameraFailed = false;
+      if (source === "onboarding") {
+        onboardingCameraStarted = true;
+      }
+      renderCameraSelectors();
+      await pollStatus();
+      await pollPreview();
+
+      const matched = availableCameras.find(function (cam) {
+        return cam.index === nextIndex;
+      });
+      const label = matched
+        ? formatCameraOptionLabel(matched)
+        : t("camera.default_name", { n: nextIndex + 1 });
+      if (settingsCameraFeedback) {
+        settingsCameraFeedback.textContent = "";
+        settingsCameraFeedback.className = "feedback-text";
+      }
+      showToast(t("camera.switched_toast", { camera: label }), false);
+    } catch (err) {
+      if (source === "onboarding") {
+        onboardingCameraFailed = true;
+        onboardingCameraStarted = false;
+        onboardFaceBadge.textContent = err.message;
+        onboardFaceBadge.className = "face-badge badge-err";
+      } else if (settingsCameraFeedback) {
+        settingsCameraFeedback.textContent = err.message;
+        settingsCameraFeedback.className = "feedback-text feedback-err";
+      }
+      showToast(t("camera.switch_error", { error: err.message }), true);
+      renderCameraSelectors();
+    } finally {
+      cameraSwitchInFlight = false;
+      if (onboardCameraSelect) {
+        onboardCameraSelect.disabled = false;
+      }
+      if (settingsCameraSelect) {
+        settingsCameraSelect.disabled = false;
+      }
+      if (refreshCamerasBtn) {
+        refreshCamerasBtn.disabled = camerasFetchInFlight;
+      }
     }
   }
 
@@ -587,10 +808,15 @@
     ui.startBtn.textContent = t("onboarding.start_scan");
     try {
       await apiRequest("POST", "/api/enrollment/start", {});
+      onboardingCameraFailed = false;
+      fetchCameras(false, false);
     } catch (err) {
       onboardingCameraStarted = false;
+      onboardingCameraFailed = true;
       ui.badgeEl.textContent = err.message;
       ui.badgeEl.className = "face-badge badge-err";
+      renderCameraSelectors();
+      fetchCameras(true, false);
     }
   }
 
@@ -780,6 +1006,7 @@
     applyConfigPlaceholders(cfg);
     syncTelegramUI("onboarding");
     syncTelegramUI("settings");
+    renderCameraSelectors();
   }
 
   function formatSnapshotStamp(filename) {
@@ -1476,6 +1703,24 @@
   if (settingsLangSelect) {
     settingsLangSelect.addEventListener("change", function () {
       loadLanguage(settingsLangSelect.value, true);
+    });
+  }
+
+  if (onboardCameraSelect) {
+    onboardCameraSelect.addEventListener("change", function () {
+      handleCameraSwitch(onboardCameraSelect, "onboarding");
+    });
+  }
+
+  if (settingsCameraSelect) {
+    settingsCameraSelect.addEventListener("change", function () {
+      handleCameraSwitch(settingsCameraSelect, "settings");
+    });
+  }
+
+  if (refreshCamerasBtn) {
+    refreshCamerasBtn.addEventListener("click", function () {
+      fetchCameras(true, true);
     });
   }
 

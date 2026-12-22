@@ -64,6 +64,11 @@
         <span id="onboard-face-badge" class="face-badge badge-neutral" data-i18n="enroll.badge_starting">Starting camera…</span>
       </div>
 
+      <div id="onboard-camera-bar" class="camera-bar hidden">
+        <label for="onboard-camera-select" class="camera-bar-label" data-i18n="camera.label">Camera</label>
+        <select id="onboard-camera-select" class="input camera-select"></select>
+      </div>
+
       <div id="onboard-preview-wrap" class="scan-preview-wrap">
         <img id="onboard-preview-img" class="preview-img hidden" alt="Mirrored live face scan preview">
         <div id="onboard-preview-placeholder" class="preview-placeholder">
@@ -392,6 +397,23 @@
                 <span id="tg-test-feedback" class="feedback-text" aria-live="polite"></span>
               </div>
             </div>
+          </section>
+
+          <section class="card" aria-labelledby="camera-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="camera-heading" class="card-title" data-i18n="camera.heading">Camera</h2>
+                <p class="card-subtitle" data-i18n="camera.subtitle">Choose which webcam FaceLock uses for face scanning and monitoring.</p>
+              </div>
+            </div>
+            <div class="field">
+              <label for="settings-camera-select" data-i18n="camera.label">Camera</label>
+              <div class="camera-control-row">
+                <select id="settings-camera-select" class="input camera-select"></select>
+                <button id="refresh-cameras-btn" class="btn btn-secondary btn-sm btn-nowrap" type="button" data-i18n="camera.refresh">Refresh</button>
+              </div>
+            </div>
+            <span id="settings-camera-feedback" class="feedback-text" aria-live="polite"></span>
           </section>
 
           <section class="card" aria-labelledby="language-heading">

@@ -1105,3 +1105,204 @@ def test_monitor_preview_mirrors_frame_and_draws_color_coded_boxes_only() -> Non
     assert tuple(int(c) for c in annotated[10, 70]) == (129, 185, 16)
     # Unknown box drawn in red BGR (68, 68, 239) at mirrored x=40, y=15.
     assert tuple(int(c) for c in annotated[15, 40]) == (68, 68, 239)
+
+
+def test_cameras_endpoint_caching_refresh_host_guard_and_live_hot_switching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/cameras caching/refresh/Host guard + POST /api/settings camera_index hot-switch."""
+    for var in (ENV_TG_TOKEN, ENV_TG_CHAT_ID):
+        monkeypatch.delenv(var, raising=False)
+
+    open_counts: dict[int, int] = {}
+    active_by_index: dict[int, int] = {}
+    double_opened: list[int] = []
+    cam_lock = threading.Lock()
+
+    class _IndexedCamera:
+        def __init__(self, index: int, *, opened: bool, width: int, height: int) -> None:
+            self._index = index
+            self._opened = opened
+            self._width = width
+            self._height = height
+            self._released = False
+            if opened:
+                with cam_lock:
+                    open_counts[index] = open_counts.get(index, 0) + 1
+                    active_by_index[index] = active_by_index.get(index, 0) + 1
+                    if active_by_index[index] > 1:
+                        double_opened.append(index)
+
+        def isOpened(self) -> bool:
+            return self._opened and not self._released
+
+        def get(self, prop_id: int) -> float:
+            if prop_id == 3:
+                return float(self._width)
+            if prop_id == 4:
+                return float(self._height)
+            return 0.0
+
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            if not self.isOpened():
+                return False, None
+            return True, np.full((self._height, self._width, 3), 100, dtype=np.uint8)
+
+        def release(self) -> None:
+            if self._opened and not self._released:
+                self._released = True
+                with cam_lock:
+                    active_by_index[self._index] = max(0, active_by_index.get(self._index, 1) - 1)
+
+    available_specs = {0: (640, 480), 1: (1280, 720)}
+
+    def camera_factory(index: int) -> _IndexedCamera:
+        if index in available_specs:
+            w, h = available_specs[index]
+            return _IndexedCamera(index, opened=True, width=w, height=h)
+        return _IndexedCamera(index, opened=False, width=0, height=0)
+
+    recognizer = _FakeRecognizer()
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=recognizer,  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=camera_factory,
+        annotate_preview=False,
+    )
+    server = create_web_server(controller, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    env = {
+        "port": server.bound_port,
+        "csrf": server.csrf_token,
+        "session": server.session_token,
+    }
+    port = server.bound_port
+
+    try:
+        # 1. Host guard rejects DNS rebinding with 403 + Connection: close.
+        st, hdrs, _ = _raw_request(
+            port, "GET", "/api/cameras", headers={"Host": f"evil.example:{port}"}
+        )
+        assert st == 403
+        assert hdrs.get("connection", "").lower() == "close"
+
+        # 2. First GET /api/cameras probes once and returns security headers.
+        st, hdrs, body = _raw_request(
+            port, "GET", "/api/cameras", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st == 200
+        assert hdrs["cache-control"] == "private, no-store"
+        assert hdrs["cross-origin-resource-policy"] == "same-origin"
+        data = json.loads(body)
+        assert data["selected_index"] == 0
+        assert [c["index"] for c in data["cameras"]] == [0, 1]
+        opens_after_first = dict(open_counts)
+
+        # 3. Second GET /api/cameras (no refresh) serves cache with ZERO hardware probing!
+        st, _, body = _raw_request(
+            port, "GET", "/api/cameras", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st == 200
+        assert dict(open_counts) == opens_after_first
+
+        # 4. GET /api/cameras?refresh=1 re-probes and picks up newly plugged camera 2.
+        available_specs[2] = (1920, 1080)
+        st, _, body = _raw_request(
+            port, "GET", "/api/cameras?refresh=1", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st == 200
+        refreshed = json.loads(body)
+        assert [c["index"] for c in refreshed["cameras"]] == [0, 1, 2]
+
+        # 5. Reject invalid camera_index values with 400 + Connection: close.
+        for bad_val in (-1, 16, True, "1", 1.5):
+            st, hdrs, _ = _raw_request(
+                port,
+                "POST",
+                "/api/settings",
+                headers=_auth_headers(env),
+                body=json.dumps({"camera_index": bad_val}).encode(),
+            )
+            assert st == 400, f"Expected 400 for camera_index={bad_val!r}, got {st}"
+            assert hdrs.get("connection", "").lower() == "close"
+
+        # 6. Active enrollment: refresh skips active index 0, and hot-switching to 1
+        #    closes index 0 first without double-opening!
+        st, _, _ = _raw_request(
+            port, "POST", "/api/enrollment/start", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 200
+        opens_of_0_before = open_counts.get(0, 0)
+
+        st, _, body = _raw_request(
+            port, "GET", "/api/cameras?refresh=1", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st == 200
+        assert open_counts.get(0, 0) == opens_of_0_before  # Active index 0 NOT re-opened!
+
+        st, _, body = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"camera_index": 1}).encode(),
+        )
+        assert st == 200
+        assert json.loads(body)["camera_index"] == 1
+        assert active_by_index.get(0, 0) == 0
+        assert active_by_index.get(1, 0) == 1
+
+        # Cancel enrollment, save mock encodings, arm, and hot-switch armed monitor to index 2!
+        st, _, _ = _raw_request(
+            port, "POST", "/api/enrollment/cancel", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 200
+        from face_lock.storage import save_encodings
+
+        save_encodings([recognizer.owner_vec.copy()], path=tmp_path / "encodings.npz")
+        st, _, arm_body = _raw_request(
+            port, "POST", "/api/arm", headers=_auth_headers(env), body=b"{}"
+        )
+        assert st == 200
+        assert json.loads(arm_body)["armed"] is True
+
+        # Wait briefly for monitor grabber to open camera 1, then hot-switch to camera 2.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and active_by_index.get(1, 0) == 0:
+            time.sleep(0.02)
+        assert active_by_index.get(1, 0) == 1
+
+        st, _, body = _raw_request(
+            port,
+            "POST",
+            "/api/settings",
+            headers=_auth_headers(env),
+            body=json.dumps({"camera_index": 2}).encode(),
+        )
+        assert st == 200
+        assert json.loads(body)["camera_index"] == 2
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and active_by_index.get(2, 0) == 0:
+            time.sleep(0.02)
+        assert active_by_index.get(1, 0) == 0
+        assert active_by_index.get(2, 0) == 1
+
+        st, _, status_body = _raw_request(
+            port, "GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"}
+        )
+        assert st == 200
+        assert json.loads(status_body)["armed"] is True
+        assert double_opened == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+        controller.shutdown()

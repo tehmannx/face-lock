@@ -149,9 +149,17 @@ def _check_float(
     return fval
 
 
-def _check_int(name: str, value: Any, *, minimum: int = 0) -> int:
+def _check_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ConfigError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} must be an integer in {minimum}..{maximum}, got {value!r}")
     return value
 
 
@@ -216,7 +224,7 @@ class AppConfig:
             "camera_error_threshold", self.camera_error_threshold, minimum=1
         )
         self.max_snapshots = _check_int("max_snapshots", self.max_snapshots, minimum=1)
-        self.camera_index = _check_int("camera_index", self.camera_index, minimum=0)
+        self.camera_index = _check_int("camera_index", self.camera_index, minimum=0, maximum=15)
         self.show_preview = _check_bool("show_preview", self.show_preview)
         self.language = _check_str("language", self.language).strip().lower()
         if self.language not in ("auto", *SUPPORTED_LANGUAGES):

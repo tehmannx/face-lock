@@ -1,0 +1,158 @@
+"""Unit tests for safe multi-camera enumeration without double-opening active devices."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from face_lock.camera import list_cameras
+
+
+class _ProbeCapture:
+    def __init__(
+        self,
+        *,
+        opened: bool = True,
+        width: float = 0.0,
+        height: float = 0.0,
+        frame_shape: tuple[int, int, int] | None = None,
+        fail_get: bool = False,
+    ) -> None:
+        self._opened = opened
+        self._width = width
+        self._height = height
+        self._frame_shape = frame_shape
+        self._fail_get = fail_get
+        self.released = False
+
+    def isOpened(self) -> bool:
+        return self._opened
+
+    def get(self, prop_id: int) -> float:
+        if self._fail_get:
+            raise RuntimeError("driver prop error")
+        if prop_id == 3:
+            return self._width
+        if prop_id == 4:
+            return self._height
+        return 0.0
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if self._frame_shape is None:
+            return False, None
+        return True, np.zeros(self._frame_shape, dtype=np.uint8)
+
+    def release(self) -> None:
+        self.released = True
+
+
+def test_list_cameras_detects_multiple_skips_active_and_releases_all(tmp_path: Path) -> None:
+    probed_indices: list[int] = []
+    created_caps: list[_ProbeCapture] = []
+
+    def fake_opener(index: int) -> _ProbeCapture:
+        probed_indices.append(index)
+        if index == 0:
+            raise AssertionError("active_index 0 must NEVER be re-opened during enumeration")
+        if index == 1:
+            cap = _ProbeCapture(opened=True, width=1920.0, height=1080.0)
+        elif index == 2:
+            # Exercises fallback resolution probing via cap.read() when cap.get returns 0.
+            cap = _ProbeCapture(opened=True, width=0.0, height=0.0, frame_shape=(480, 640, 3))
+        else:
+            cap = _ProbeCapture(opened=False)
+        created_caps.append(cap)
+        return cap
+
+    # Simulate Linux V4L2 sysfs device names for video0 and video1 (video2 has no sysfs name).
+    (tmp_path / "video0").mkdir()
+    (tmp_path / "video0" / "name").write_text("Integrated HD Webcam\n", encoding="utf-8")
+    (tmp_path / "video1").mkdir()
+    (tmp_path / "video1" / "name").write_text("Logitech C920 Pro\n", encoding="utf-8")
+
+    cameras = list_cameras(
+        max_index=6,
+        active_index=0,
+        active_resolution=(1280, 720),
+        opener=fake_opener,
+        platform_name="linux",
+        sysfs_root=tmp_path,
+    )
+
+    assert cameras == [
+        {
+            "index": 0,
+            "name": "Integrated HD Webcam (1280×720)",
+            "width": 1280,
+            "height": 720,
+        },
+        {
+            "index": 1,
+            "name": "Logitech C920 Pro (1920×1080)",
+            "width": 1920,
+            "height": 1080,
+        },
+        {
+            "index": 2,
+            "name": "Camera 3 (640×480)",
+            "width": 640,
+            "height": 480,
+        },
+    ]
+
+    # Stopped early after 2 consecutive misses at index 3 and 4 (never probed index 5!).
+    assert probed_indices == [1, 2, 3, 4]
+    assert all(cap.released for cap in created_caps)
+
+
+def test_list_cameras_stops_early_after_two_consecutive_misses_from_index_two() -> None:
+    probed: list[int] = []
+    caps: list[_ProbeCapture] = []
+
+    def fake_opener(index: int) -> _ProbeCapture:
+        probed.append(index)
+        cap = _ProbeCapture(opened=(index == 0), width=640.0, height=480.0)
+        caps.append(cap)
+        return cap
+
+    cameras = list_cameras(max_index=6, opener=fake_opener, platform_name="win32")
+
+    assert cameras == [
+        {"index": 0, "name": "Camera 1 (640×480)", "width": 640, "height": 480}
+    ]
+    # Index 0 hit, index 1 miss (1), index 2 miss (2 consecutive & index >= 2 -> stop!).
+    assert probed == [0, 1, 2]
+    assert all(cap.released for cap in caps)
+
+
+def test_list_cameras_releases_handle_on_exception_and_includes_high_active_index() -> None:
+    caps: list[_ProbeCapture] = []
+
+    def fake_opener(index: int) -> Any:
+        if index == 0:
+            cap = _ProbeCapture(opened=True, fail_get=True)
+            caps.append(cap)
+            return cap
+        cap = _ProbeCapture(opened=False)
+        caps.append(cap)
+        return cap
+
+    cameras = list_cameras(
+        max_index=4,
+        active_index=7,
+        active_resolution=(1280, 720),
+        opener=fake_opener,
+        platform_name="darwin",
+    )
+
+    assert [c["index"] for c in cameras] == [0, 7]
+    assert cameras[0] == {"index": 0, "name": "Camera 1", "width": None, "height": None}
+    assert cameras[1] == {
+        "index": 7,
+        "name": "Camera 8 (1280×720)",
+        "width": 1280,
+        "height": 720,
+    }
+    assert all(cap.released for cap in caps)

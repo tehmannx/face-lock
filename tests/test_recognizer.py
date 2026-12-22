@@ -12,6 +12,7 @@ from face_lock.recognizer import (
     DETECT_SCALE,
     FaceEngineImportError,
     FaceRecognizer,
+    enhance_low_contrast_rgb,
     load_face_recognition_module,
 )
 
@@ -188,3 +189,130 @@ def test_detect_landmarks_rgb_uses_large_model_and_falls_back_to_small() -> None
     assert calls == ["large", "small"]
     assert len(lms) == 1
     assert lms[0]["nose_tip"] == [(100, 120)]
+
+
+def test_enhance_low_contrast_rgb_preserves_shape_dtype_and_boosts_contrast() -> None:
+    # Low-contrast dark gradient simulating a backlit laptop webcam frame.
+    grad = np.linspace(18, 42, 64, dtype=np.uint8)
+    dark_rgb = np.broadcast_to(grad[:, None, None], (64, 64, 3)).copy()
+    original_copy = dark_rgb.copy()
+
+    enhanced = enhance_low_contrast_rgb(dark_rgb)
+
+    assert enhanced.shape == dark_rgb.shape
+    assert enhanced.dtype == np.uint8
+    assert enhanced.flags["C_CONTIGUOUS"]
+    # Input array must NEVER be mutated (keeps raw snapshots untouched).
+    np.testing.assert_array_equal(dark_rgb, original_copy)
+    # CLAHE expands dynamic range on low-contrast luminance gradients.
+    assert float(enhanced.std()) > float(dark_rgb.std())
+
+
+def test_analyze_frame_clahe_fallback_rescues_backlit_owner_and_encodes_unenhanced_rgb() -> None:
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+
+    # Low-contrast dark frame so enhanced_rgb differs measurably from raw rgb.
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    frame_bgr = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+
+    phone_box = (10, 40, 40, 10)
+    owner_box = (55, 90, 90, 55)
+    location_calls: list[float] = []
+    encode_inputs_std: list[float] = []
+
+    class _BacklitBackend:
+        def face_locations(self, rgb, model="hog"):
+            std = float(rgb.std())
+            location_calls.append(std)
+            if std <= 8.0:
+                # Raw backlit frame: HOG only sees bright phone/unknown face.
+                return [phone_box]
+            # CLAHE-enhanced frame: HOG sees overlapping phone_box + rescued owner_box!
+            return [(11, 39, 39, 11), owner_box]
+
+        def face_encodings(self, rgb, locations):
+            encode_inputs_std.append(float(rgb.std()))
+            return [owner_vec if loc == owner_box else intruder_vec for loc in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec = FaceRecognizer(backend=_BacklitBackend(), detect_scale=1.0)
+    result = rec.analyze_frame(frame_bgr, known, tolerance=0.55)
+
+    assert result.owner_present is True
+    assert result.unknown_present is True
+    # Overlapping phone_box duplicate (IoU > 0.4) was merged away; exactly 2 faces remain.
+    assert result.face_count == 2
+    assert len(location_calls) == 2
+    assert location_calls[1] > location_calls[0]
+    # Both encoding calls MUST run on the original unenhanced rgb (low std), never CLAHE!
+    assert len(encode_inputs_std) == 2
+    assert all(std <= 8.0 for std in encode_inputs_std)
+
+
+def test_analyze_frame_skips_clahe_when_owner_already_detected() -> None:
+    owner_vec = np.zeros(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+    frame_bgr = np.full((64, 64, 3), 80, dtype=np.uint8)
+    loc_calls = 0
+
+    class _ClearBackend:
+        def face_locations(self, rgb, model="hog"):
+            nonlocal loc_calls
+            loc_calls += 1
+            return [(10, 40, 40, 10)]
+
+        def face_encodings(self, rgb, locations):
+            return [owner_vec for _ in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec = FaceRecognizer(backend=_ClearBackend(), detect_scale=1.0)
+    res = rec.analyze_frame(frame_bgr, known, tolerance=0.55)
+    assert res.owner_present is True
+    assert loc_calls == 1  # Zero CLAHE overhead in good lighting!
+
+
+def test_confirm_full_res_clahe_rescue_aborts_intruder_lock_but_not_shoulder_surf() -> None:
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    frame_bgr = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+    phone_box = (5, 35, 35, 5)
+    owner_box = (55, 95, 95, 55)
+    encode_stds: list[float] = []
+
+    class _BacklitFullResBackend:
+        def face_locations(self, rgb, model="hog"):
+            if float(rgb.std()) <= 8.0:
+                return [phone_box]
+            return [phone_box, owner_box]
+
+        def face_encodings(self, rgb, locations):
+            encode_stds.append(float(rgb.std()))
+            return [owner_vec if loc == owner_box else intruder_vec for loc in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec = FaceRecognizer(backend=_BacklitFullResBackend(), detect_scale=0.5)
+
+    # INTRUDER_GUARD (require_no_owner=True): CLAHE rescues owner -> abort lock!
+    still_unknown, owner_recognized = rec.confirm_full_res(
+        frame_bgr, known, 0.55, require_no_owner=True
+    )
+    assert (still_unknown, owner_recognized) == (False, True)
+    # Encodings were computed strictly from original unenhanced full_rgb.
+    assert encode_stds and all(std <= 8.0 for std in encode_stds)
+
+    # SHOULDER_SURF (require_no_owner=False): still confirms unknown and locks!
+    still_unknown_surf, _ = rec.confirm_full_res(
+        frame_bgr, known, 0.55, require_no_owner=False
+    )
+    assert still_unknown_surf is True

@@ -369,6 +369,16 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.controller.get_public_config())
                 return
 
+            if path == "/api/cameras":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                refresh_raw = (qs.get("refresh") or [""])[0].strip().lower()
+                refresh = refresh_raw in ("1", "true", "yes")
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.server.controller.get_cameras(refresh=refresh),
+                )
+                return
+
             if path == "/api/preview.jpg":
                 jpeg = self.server.controller.get_preview_jpeg()
                 if jpeg is None:

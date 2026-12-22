@@ -1181,6 +1181,37 @@ code {
   border-top: 1px solid rgba(36, 48, 69, 0.7);
 }
 
+.camera-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.camera-bar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.camera-control-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.camera-select {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.btn-nowrap {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .detect-box {
   display: flex;
   flex-direction: column;
