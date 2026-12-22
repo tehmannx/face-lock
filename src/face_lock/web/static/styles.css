@@ -1303,6 +1303,31 @@ code {
 }
 
 /* Snapshots */
+.snaps-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.snaps-selected-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: #6ee7b7;
+}
+
+.snaps-selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .snapshots-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
@@ -1310,10 +1335,37 @@ code {
 }
 
 .snapshot-card {
+  position: relative;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 9px;
   overflow: hidden;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.snapshot-card:hover {
+  border-color: var(--border-strong);
+}
+
+.snapshot-card.selected {
+  border-color: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
+}
+
+.snapshot-thumb-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: #070a10;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.snapshot-thumb-btn:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: -2px;
 }
 
 .snapshot-thumb {
@@ -1322,6 +1374,119 @@ code {
   object-fit: cover;
   display: block;
   background: #070a10;
+  transition: transform 0.2s ease, filter 0.2s ease;
+}
+
+.snapshot-card:hover .snapshot-thumb {
+  transform: scale(1.03);
+  filter: brightness(1.04);
+}
+
+.snapshot-select-wrap {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: rgba(11, 15, 23, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.snapshot-card:hover .snapshot-select-wrap,
+.snapshot-card:focus-within .snapshot-select-wrap,
+.snapshot-card.selected .snapshot-select-wrap,
+.snapshots-grid.selection-mode .snapshot-select-wrap {
+  opacity: 1;
+}
+
+.snapshot-select-wrap:hover {
+  border-color: rgba(241, 245, 249, 0.7);
+  background: rgba(11, 15, 23, 0.88);
+}
+
+.snapshot-select-input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.snapshot-check-indicator {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(203, 213, 225, 0.75);
+  background: rgba(15, 23, 42, 0.6);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  color: transparent;
+  pointer-events: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.snapshot-select-input:checked + .snapshot-check-indicator {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #042016;
+}
+
+.snapshot-select-input:focus-visible + .snapshot-check-indicator {
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.55);
+}
+
+.snapshot-delete-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(11, 15, 23, 0.74);
+  backdrop-filter: blur(6px);
+  color: #e2e8f0;
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.82;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.snapshot-card:hover .snapshot-delete-btn,
+.snapshot-card:focus-within .snapshot-delete-btn {
+  opacity: 1;
+}
+
+.snapshot-delete-btn:hover:not(:disabled),
+.snapshot-delete-btn:focus-visible:not(:disabled) {
+  background: rgba(239, 68, 68, 0.88);
+  border-color: rgba(248, 113, 113, 0.9);
+  color: #ffffff;
+  outline: none;
+}
+
+.snapshot-delete-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .snapshot-meta {
@@ -1337,6 +1502,161 @@ code {
   text-align: center;
   color: var(--text-muted);
   font-size: 13px;
+  grid-column: 1 / -1;
+}
+
+/* Snapshot Lightbox Modal */
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(5, 8, 14, 0.88);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.lightbox-dialog {
+  width: min(94vw, 1120px);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.lightbox-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(17, 24, 39, 0.88);
+  border: 1px solid rgba(51, 65, 85, 0.8);
+  pointer-events: auto;
+}
+
+.lightbox-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lightbox-timestamp {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.lightbox-counter {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lightbox-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.lightbox-icon-btn:hover,
+.lightbox-icon-btn:focus-visible {
+  background: #1e293b;
+  border-color: var(--text-muted);
+  outline: none;
+}
+
+.lightbox-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  pointer-events: none;
+}
+
+.lightbox-img {
+  max-width: min(90vw, 1020px);
+  max-height: 78vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 12px;
+  border: 1px solid rgba(51, 65, 85, 0.85);
+  background: #070a10;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  display: block;
+  pointer-events: auto;
+}
+
+.lightbox-nav-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(11, 15, 23, 0.78);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: 26px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.lightbox-nav-prev {
+  left: 10px;
+}
+
+.lightbox-nav-next {
+  right: 10px;
+}
+
+.lightbox-nav-btn:hover:not(:disabled),
+.lightbox-nav-btn:focus-visible:not(:disabled) {
+  background: rgba(30, 41, 59, 0.94);
+  border-color: rgba(241, 245, 249, 0.65);
+  outline: none;
+}
+
+.lightbox-nav-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
 }
 
 /* Re-enrollment Modal */

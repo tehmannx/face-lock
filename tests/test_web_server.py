@@ -1306,3 +1306,204 @@ def test_cameras_endpoint_caching_refresh_host_guard_and_live_hot_switching(
         server.server_close()
         thread.join(timeout=3.0)
         controller.shutdown()
+
+
+def test_single_snapshot_delete_endpoint_and_security_guards(web_env: dict[str, Any]) -> None:
+    """DELETE /api/snapshots/<filename>: happy path, 404, traversal/symlink, and CSRF/session."""
+    port = web_env["port"]
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+
+    snap1 = "intruder_20261222_100001_111111.jpg"
+    snap2 = "intruder_20261222_100002_222222.jpg"
+    (snaps_dir / snap1).write_bytes(b"\xff\xd8ONE\xff\xd9")
+    (snaps_dir / snap2).write_bytes(b"\xff\xd8TWO\xff\xd9")
+
+    outside = web_env["tmp_path"] / "keep_me.txt"
+    outside.write_text("do not delete", encoding="utf-8")
+    symlink_name = "intruder_20261222_100003_333333.jpg"
+    try:
+        (snaps_dir / symlink_name).symlink_to(outside)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+
+    # 1. Security guards on DELETE /api/snapshots/<filename> -> 403 + Connection: close.
+    # Bad Host
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap1}",
+        headers={**_auth_headers(web_env, json_ct=False), "Host": f"evil.example:{port}"},
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # Bad CSRF
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap1}",
+        headers=_auth_headers(web_env, csrf="bad-csrf", json_ct=False),
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # Missing session cookie
+    no_cookie = _auth_headers(web_env, json_ct=False)
+    del no_cookie["Cookie"]
+    st, hdrs, _ = _raw_request(port, "DELETE", f"/api/snapshots/{snap1}", headers=no_cookie)
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # Cross-origin Origin
+    bad_origin = _auth_headers(web_env, json_ct=False)
+    bad_origin["Origin"] = "http://attacker.example"
+    st, hdrs, _ = _raw_request(port, "DELETE", f"/api/snapshots/{snap1}", headers=bad_origin)
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+    assert (snaps_dir / snap1).is_file()
+
+    # 2. Path traversal and invalid filenames rejected with 400 + Connection: close.
+    for bad_path in (
+        "/api/snapshots/..%2Fkeep_me.txt",
+        "/api/snapshots/../../etc/passwd",
+        "/api/snapshots/bad_name.jpg",
+        "/api/snapshots/sub%2Fintruder_20261222_100001_111111.jpg",
+        "/api/snapshots/",
+    ):
+        st, hdrs, _ = _raw_request(
+            port, "DELETE", bad_path, headers=_auth_headers(web_env, json_ct=False)
+        )
+        assert st == 400, f"Expected 400 for DELETE {bad_path}, got {st}"
+        assert hdrs.get("connection", "").lower() == "close"
+    assert outside.is_file()
+
+    # Symlink rejected cleanly without unlinking target.
+    if has_symlink:
+        st, hdrs, _ = _raw_request(
+            port,
+            "DELETE",
+            f"/api/snapshots/{symlink_name}",
+            headers=_auth_headers(web_env, json_ct=False),
+        )
+        assert st == 404
+        assert hdrs.get("connection", "").lower() == "close"
+        assert outside.is_file()
+
+    # 3. Missing valid filename -> 404 + Connection: close.
+    st, hdrs, _ = _raw_request(
+        port,
+        "DELETE",
+        "/api/snapshots/intruder_20261222_999999_999999.jpg",
+        headers=_auth_headers(web_env, json_ct=False),
+    )
+    assert st == 404
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 4. Happy path deletes exactly snap1 and reports remaining=1.
+    st, _, body = _raw_request(
+        port,
+        "DELETE",
+        f"/api/snapshots/{snap1}",
+        headers=_auth_headers(web_env, json_ct=False),
+    )
+    assert st == 200
+    assert json.loads(body) == {"ok": True, "deleted": snap1, "remaining": 1}
+    assert not (snaps_dir / snap1).exists()
+    assert (snaps_dir / snap2).is_file()
+
+
+def test_bulk_snapshot_delete_endpoint_validation_and_guards(web_env: dict[str, Any]) -> None:
+    """POST /api/snapshots/delete: bulk delete, validation, caps, and CSRF/session guards."""
+    port = web_env["port"]
+    snaps_dir: Path = web_env["tmp_path"] / "snapshots"
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+
+    snap1 = "intruder_20261222_110001_111111.jpg"
+    snap2 = "intruder_20261222_110002_222222.jpg"
+    snap3 = "intruder_20261222_110003_333333.jpg"
+    missing_snap = "intruder_20261222_110004_444444.jpg"
+    for name in (snap1, snap2, snap3):
+        (snaps_dir / name).write_bytes(b"\xff\xd8DATA\xff\xd9")
+
+    # 1. Security guards (missing session cookie, bad CSRF, bad Origin) -> 403 + Connection: close.
+    no_cookie = _auth_headers(web_env)
+    del no_cookie["Cookie"]
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=no_cookie,
+        body=json.dumps({"filenames": [snap1]}).encode(),
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=_auth_headers(web_env, csrf="wrong"),
+        body=json.dumps({"filenames": [snap1]}).encode(),
+    )
+    assert st == 403
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # Non-JSON Content-Type -> 415 + Connection: close.
+    bad_ct = _auth_headers(web_env, json_ct=False)
+    bad_ct["Content-Type"] = "text/plain"
+    st, hdrs, _ = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=bad_ct,
+        body=json.dumps({"filenames": [snap1]}).encode(),
+    )
+    assert st == 415
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 2. Invalid payloads rejected with 400 + Connection: close without deleting anything!
+    for bad_body in (
+        {"filenames": []},
+        {"filenames": "not-a-list"},
+        {"filenames": [snap1, "../secret.txt"]},
+        {"filenames": [snap1, 123]},
+        {"filenames": [snap1, "bad_name.jpg"]},
+        {
+            "filenames": [
+                f"intruder_20261222_120000_{i:06d}.jpg" for i in range(201)
+            ]
+        },
+    ):
+        st, hdrs, _ = _raw_request(
+            port,
+            "POST",
+            "/api/snapshots/delete",
+            headers=_auth_headers(web_env),
+            body=json.dumps(bad_body).encode(),
+        )
+        assert st == 400, f"Expected 400 for {bad_body!r}, got {st}"
+        assert hdrs.get("connection", "").lower() == "close"
+
+    # All 3 files MUST still exist because validation runs before any unlink.
+    assert all((snaps_dir / name).is_file() for name in (snap1, snap2, snap3))
+
+    # 3. Happy path: deletes snap1 & snap2, ignores missing_snap & duplicates, leaves snap3.
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/snapshots/delete",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"filenames": [snap1, snap2, snap1, missing_snap]}).encode(),
+    )
+    assert st == 200
+    assert json.loads(body) == {
+        "ok": True,
+        "deleted": [snap1, snap2],
+        "deleted_count": 2,
+        "remaining": 1,
+    }
+    assert not (snaps_dir / snap1).exists()
+    assert not (snaps_dir / snap2).exists()
+    assert (snaps_dir / snap3).is_file()

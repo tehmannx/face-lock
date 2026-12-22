@@ -8,7 +8,12 @@ from typing import Any
 
 import numpy as np
 
-from face_lock.camera import _default_capture_backend, list_cameras, open_camera
+from face_lock.camera import (
+    _default_capture_backend,
+    _windows_directshow_names,
+    list_cameras,
+    open_camera,
+)
 
 
 class _ProbeCapture:
@@ -253,3 +258,111 @@ def test_list_cameras_silences_and_restores_opencv_log_level_and_handles_missing
         cv2_module=fake_cv2_without_logging,
     )
     assert len(cams2) == 1
+
+
+def test_windows_directshow_names_normalizes_dshow_offsets_and_sanitizes() -> None:
+    seen_backends: list[int] = []
+    fake_cv2 = SimpleNamespace(CAP_DSHOW=700)
+    long_name = "UltraWide Studio Webcam " + ("X" * 90)
+
+    def fake_enumerator(backend: int) -> list[Any]:
+        seen_backends.append(backend)
+        return [
+            SimpleNamespace(index=700, name="  HD Pro\x00 Webcam\r\nC920\x07  "),
+            SimpleNamespace(index=701, name="HP FHD Camera\t\n"),
+            SimpleNamespace(index=2, name=long_name),
+            SimpleNamespace(index=-1, name="Negative Ignored"),
+            SimpleNamespace(index=True, name="Bool Ignored"),
+            SimpleNamespace(index=703, name="\x00\x01\x1f   "),
+        ]
+
+    names = _windows_directshow_names(enumerator=fake_enumerator, cv2_module=fake_cv2)
+
+    assert seen_backends == [700]
+    assert names == {
+        0: "HD Pro Webcam C920",
+        1: "HP FHD Camera",
+        2: long_name[:80],
+    }
+
+
+def test_windows_directshow_names_graceful_fallback_on_missing_or_error(
+    monkeypatch: Any,
+) -> None:
+    fake_cv2 = SimpleNamespace(CAP_DSHOW=700)
+
+    # Enumerator raises -> returns empty dict cleanly.
+    def broken_enumerator(_backend: int) -> Any:
+        raise RuntimeError("DirectShow COM init failed")
+
+    assert _windows_directshow_names(enumerator=broken_enumerator, cv2_module=fake_cv2) == {}
+
+    # Missing cv2_enumerate_cameras package -> returns empty dict cleanly.
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "cv2_enumerate_cameras":
+            raise ImportError("No module named 'cv2_enumerate_cameras'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert _windows_directshow_names(cv2_module=fake_cv2) == {}
+
+
+def test_list_cameras_applies_windows_hardware_names_to_active_and_probed() -> None:
+    fake_cv2 = SimpleNamespace(CAP_ANY=0, CAP_DSHOW=700)
+    caps: list[_ProbeCapture] = []
+
+    def fake_opener(index: int) -> _ProbeCapture:
+        if index == 0:
+            raise AssertionError("active_index 0 must not be re-opened")
+        if index == 1:
+            cap = _ProbeCapture(opened=True, width=1280.0, height=720.0)
+        elif index == 2:
+            # No entry in DirectShow name map -> must fall back to "Camera 3 (640×480)".
+            cap = _ProbeCapture(opened=True, width=640.0, height=480.0)
+        else:
+            cap = _ProbeCapture(opened=False)
+        caps.append(cap)
+        return cap
+
+    def fake_enumerator(backend: int) -> list[Any]:
+        assert backend == 700
+        return [
+            SimpleNamespace(index=700, name="HD Pro Webcam C920"),
+            SimpleNamespace(index=701, name="HP FHD Camera"),
+        ]
+
+    cameras = list_cameras(
+        max_index=6,
+        active_index=0,
+        active_resolution=(640, 480),
+        opener=fake_opener,
+        platform_name="win32",
+        cv2_module=fake_cv2,
+        windows_enumerator=fake_enumerator,
+    )
+
+    assert cameras == [
+        {
+            "index": 0,
+            "name": "HD Pro Webcam C920 (640×480)",
+            "width": 640,
+            "height": 480,
+        },
+        {
+            "index": 1,
+            "name": "HP FHD Camera (1280×720)",
+            "width": 1280,
+            "height": 720,
+        },
+        {
+            "index": 2,
+            "name": "Camera 3 (640×480)",
+            "width": 640,
+            "height": 480,
+        },
+    ]
+    assert all(cap.released for cap in caps)

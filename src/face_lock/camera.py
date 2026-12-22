@@ -121,6 +121,76 @@ class Camera:
         return open_camera(index, allow_fallback=True)
 
 
+def _sanitize_camera_name(raw: Any) -> str | None:
+    """Strip control characters, collapse whitespace, and cap camera name at 80 chars."""
+    if not isinstance(raw, str):
+        return None
+    filtered = "".join(
+        ch
+        if ch in ("\t", "\n", "\r") or not (ord(ch) < 32 or 127 <= ord(ch) <= 159)
+        else ""
+        for ch in raw
+    )
+    cleaned = " ".join(filtered.split())[:80].strip()
+    return cleaned or None
+
+
+def _windows_directshow_names(
+    enumerator: Callable[[int], Any] | None = None,
+    *,
+    cv2_module: Any | None = None,
+) -> dict[int, str]:
+    """Return ``{camera_index: hardware_name}`` for Windows DirectShow cameras.
+
+    Lazily imports ``cv2_enumerate_cameras.enumerate_cameras`` and queries
+    ``cv2.CAP_DSHOW``. Normalizes backend-encoded indices (e.g., ``700`` -> ``0``
+    when ``cv2.CAP_DSHOW == 700``), sanitizes names, and returns ``{}`` on any
+    import or driver error so callers gracefully fall back to generic labels.
+    """
+    mod = cv2_module
+    if mod is None:
+        try:
+            import cv2 as mod  # type: ignore[no-redef]
+        except Exception:
+            return {}
+
+    cap_dshow = int(getattr(mod, "CAP_DSHOW", 700))
+
+    enum_fn = enumerator
+    if enum_fn is None:
+        try:
+            from cv2_enumerate_cameras import enumerate_cameras  # type: ignore[import-not-found]
+
+            enum_fn = enumerate_cameras
+        except Exception:
+            return {}
+
+    try:
+        devices = enum_fn(cap_dshow)
+    except Exception:
+        return {}
+
+    if devices is None:
+        return {}
+
+    names: dict[int, str] = {}
+    try:
+        for cam in devices:
+            raw_index = getattr(cam, "index", None)
+            if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+                continue
+            idx = raw_index - cap_dshow if (cap_dshow > 0 and raw_index >= cap_dshow) else raw_index
+            if idx < 0:
+                continue
+            cleaned = _sanitize_camera_name(getattr(cam, "name", None))
+            if cleaned and idx not in names:
+                names[idx] = cleaned
+    except Exception:
+        return names
+
+    return names
+
+
 def _read_linux_camera_name(
     index: int,
     *,
@@ -133,14 +203,10 @@ def _read_linux_camera_name(
         return None
     name_path = sysfs_root / f"video{index}" / "name"
     try:
-        raw = name_path.read_text(encoding="utf-8", errors="replace").strip()
+        raw = name_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    if not raw:
-        return None
-    # Collapse internal whitespace/newlines and bound length for clean UI labels.
-    cleaned = " ".join(raw.split())[:80]
-    return cleaned or None
+    return _sanitize_camera_name(raw)
 
 
 def _normalize_dim(val: Any) -> int | None:
@@ -217,6 +283,7 @@ def list_cameras(
     platform_name: str | None = None,
     sysfs_root: Path = _LINUX_V4L2_SYSFS,
     cv2_module: Any | None = None,
+    windows_enumerator: Callable[[int], Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Safely enumerate available cameras without ever double-opening ``active_index``.
 
@@ -230,20 +297,34 @@ def list_cameras(
         platform_name: Optional platform override for testing.
         sysfs_root: Optional Linux V4L2 sysfs path override for testing.
         cv2_module: Optional OpenCV module override for testing.
+        windows_enumerator: Optional ``enumerate_cameras`` override for testing.
 
     Returns:
         List of ``{"index": int, "name": str, "width": int | None, "height": int | None}``.
     """
+    plat = sys.platform if platform_name is None else platform_name
+
     if opener is None:
         def open_fn(idx: int) -> Any:
             return open_camera(
                 idx,
                 allow_fallback=False,
                 cv2_module=cv2_module,
-                platform_name=platform_name,
+                platform_name=plat,
             )
     else:
         open_fn = opener
+
+    win_names: dict[int, str] = (
+        _windows_directshow_names(enumerator=windows_enumerator, cv2_module=cv2_module)
+        if plat == "win32"
+        else {}
+    )
+
+    def _friendly_name(idx: int) -> str | None:
+        if plat == "win32":
+            return win_names.get(idx)
+        return _read_linux_camera_name(idx, platform_name=plat, sysfs_root=sysfs_root)
 
     probe_limit = max(1, min(int(max_index), MAX_CAMERA_INDEX + 1))
 
@@ -254,9 +335,7 @@ def list_cameras(
         for index in range(probe_limit):
             if active_index is not None and index == active_index:
                 w, h = _normalize_resolution(active_resolution)
-                friendly = _read_linux_camera_name(
-                    index, platform_name=platform_name, sysfs_root=sysfs_root
-                )
+                friendly = _friendly_name(index)
                 cameras.append(
                     {
                         "index": index,
@@ -288,9 +367,7 @@ def list_cameras(
 
             if opened:
                 consecutive_misses = 0
-                friendly = _read_linux_camera_name(
-                    index, platform_name=platform_name, sysfs_root=sysfs_root
-                )
+                friendly = _friendly_name(index)
                 cameras.append(
                     {
                         "index": index,
@@ -314,9 +391,7 @@ def list_cameras(
         and all(cam["index"] != active_index for cam in cameras)
     ):
         w, h = _normalize_resolution(active_resolution)
-        friendly = _read_linux_camera_name(
-            active_index, platform_name=platform_name, sysfs_root=sysfs_root
-        )
+        friendly = _friendly_name(active_index)
         cameras.append(
             {
                 "index": active_index,
@@ -337,6 +412,7 @@ __all__ = [
     "MAX_CAMERA_INDEX",
     "Camera",
     "_default_capture_backend",
+    "_windows_directshow_names",
     "list_cameras",
     "open_camera",
 ]

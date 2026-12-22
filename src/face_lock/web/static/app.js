@@ -52,6 +52,16 @@
   let cameraSwitchInFlight = false;
   let onboardingCameraFailed = false;
 
+  // Snapshots gallery & lightbox state
+  let snapshotsList = [];
+  const selectedSnapshots = new Set();
+  const deletingSnapshots = new Set();
+  let bulkDeleteInFlight = false;
+  let lightboxOpen = false;
+  let lightboxIndex = -1;
+  let lightboxFilename = "";
+  let lightboxDeleteInFlight = false;
+
   // Onboarding & Scan state
   let inOnboardingStep2 = false;
   let onboardingCameraStarted = false;
@@ -140,6 +150,20 @@
   const snapshotsGrid = document.getElementById("snapshots-grid");
   const refreshSnapsBtn = document.getElementById("refresh-snaps-btn");
   const clearSnapsBtn = document.getElementById("clear-snaps-btn");
+  const snapsSelectionBar = document.getElementById("snaps-selection-bar");
+  const snapsSelectedCount = document.getElementById("snaps-selected-count");
+  const snapsSelectAllBtn = document.getElementById("snaps-select-all-btn");
+  const snapsDeleteSelectedBtn = document.getElementById("snaps-delete-selected-btn");
+  const snapsCancelSelectBtn = document.getElementById("snaps-cancel-select-btn");
+
+  const snapshotLightbox = document.getElementById("snapshot-lightbox");
+  const lightboxImg = document.getElementById("lightbox-img");
+  const lightboxTimestamp = document.getElementById("lightbox-timestamp");
+  const lightboxCounter = document.getElementById("lightbox-counter");
+  const lightboxPrevBtn = document.getElementById("lightbox-prev-btn");
+  const lightboxNextBtn = document.getElementById("lightbox-next-btn");
+  const lightboxDeleteBtn = document.getElementById("lightbox-delete-btn");
+  const lightboxCloseBtn = document.getElementById("lightbox-close-btn");
 
   const toleranceSlider = document.getElementById("tolerance-slider");
   const toleranceBadge = document.getElementById("tolerance-badge");
@@ -282,6 +306,11 @@
     if (camerasFetchInFlight && refreshCamerasBtn) {
       refreshCamerasBtn.textContent = t("camera.refreshing");
     }
+    syncLightboxControlLabels();
+    renderSnapshotsGrid();
+    if (lightboxOpen) {
+      renderLightbox();
+    }
     if (tgDetectActiveContext) {
       const activeUi = getTelegramUI(tgDetectActiveContext);
       if (tgDetectPhase === "checking") {
@@ -411,6 +440,9 @@
   function setActiveTab(tabName) {
     if (tabName !== "settings") {
       stopTelegramDetect(false);
+    }
+    if (tabName !== "snapshots" && lightboxOpen) {
+      closeLightbox();
     }
     activeTab = tabName;
     tabBtns.forEach(function (btn) {
@@ -1017,44 +1049,348 @@
     return m[1] + "-" + m[2] + "-" + m[3] + " " + m[4] + ":" + m[5] + ":" + m[6];
   }
 
+  function syncLightboxControlLabels() {
+    if (lightboxPrevBtn) {
+      const prevLabel = t("lightbox.previous");
+      lightboxPrevBtn.setAttribute("aria-label", prevLabel);
+      lightboxPrevBtn.title = prevLabel;
+    }
+    if (lightboxNextBtn) {
+      const nextLabel = t("lightbox.next");
+      lightboxNextBtn.setAttribute("aria-label", nextLabel);
+      lightboxNextBtn.title = nextLabel;
+    }
+    if (lightboxCloseBtn) {
+      const closeLabel = t("lightbox.close");
+      lightboxCloseBtn.setAttribute("aria-label", closeLabel);
+      lightboxCloseBtn.title = closeLabel;
+    }
+    if (lightboxDeleteBtn) {
+      lightboxDeleteBtn.textContent = t("lightbox.delete");
+    }
+  }
+
+  function updateSnapshotsBadge() {
+    if (snapshotsList.length > 0) {
+      snapshotsCountBadge.textContent = String(snapshotsList.length);
+      snapshotsCountBadge.classList.remove("hidden");
+    } else {
+      snapshotsCountBadge.classList.add("hidden");
+    }
+    if (clearSnapsBtn) {
+      clearSnapsBtn.disabled = snapshotsList.length === 0;
+    }
+  }
+
+  function syncSelectionBar() {
+    const count = selectedSnapshots.size;
+    if (snapsSelectionBar) {
+      snapsSelectionBar.classList.toggle("hidden", count === 0);
+    }
+    snapshotsGrid.classList.toggle("selection-mode", count > 0);
+    if (count === 0) {
+      return;
+    }
+    if (snapsSelectedCount) {
+      snapsSelectedCount.textContent = t("snapshots.selected_count", { count: count });
+    }
+    if (snapsSelectAllBtn) {
+      const allSelected = snapshotsList.length > 0 && count === snapshotsList.length;
+      snapsSelectAllBtn.textContent = allSelected
+        ? t("snapshots.deselect_all")
+        : t("snapshots.select_all");
+      snapsSelectAllBtn.disabled = bulkDeleteInFlight;
+    }
+    if (snapsDeleteSelectedBtn) {
+      snapsDeleteSelectedBtn.textContent = t("snapshots.delete_selected", { count: count });
+      snapsDeleteSelectedBtn.disabled = bulkDeleteInFlight;
+    }
+    if (snapsCancelSelectBtn) {
+      snapsCancelSelectBtn.disabled = bulkDeleteInFlight;
+    }
+  }
+
+  function renderLightbox() {
+    if (!lightboxOpen) {
+      return;
+    }
+    if (!snapshotsList.length || lightboxIndex < 0 || lightboxIndex >= snapshotsList.length) {
+      closeLightbox();
+      return;
+    }
+    const item = snapshotsList[lightboxIndex];
+    lightboxFilename = item.filename;
+    const stamp = formatSnapshotStamp(item.filename);
+
+    lightboxImg.src = item.url;
+    lightboxImg.alt = stamp;
+    lightboxTimestamp.textContent = stamp;
+    lightboxCounter.textContent = String(lightboxIndex + 1) + " / " + String(snapshotsList.length);
+
+    const showNav = snapshotsList.length > 1;
+    lightboxPrevBtn.classList.toggle("hidden", !showNav);
+    lightboxNextBtn.classList.toggle("hidden", !showNav);
+    lightboxPrevBtn.disabled = lightboxIndex <= 0;
+    lightboxNextBtn.disabled = lightboxIndex >= snapshotsList.length - 1;
+    lightboxDeleteBtn.disabled = lightboxDeleteInFlight || deletingSnapshots.has(item.filename);
+    syncLightboxControlLabels();
+  }
+
+  function openLightbox(index) {
+    if (index < 0 || index >= snapshotsList.length) {
+      return;
+    }
+    lightboxOpen = true;
+    lightboxIndex = index;
+    lightboxFilename = snapshotsList[index].filename;
+    snapshotLightbox.classList.remove("hidden");
+    renderLightbox();
+    if (lightboxCloseBtn) {
+      lightboxCloseBtn.focus();
+    }
+  }
+
+  function closeLightbox() {
+    lightboxOpen = false;
+    lightboxIndex = -1;
+    lightboxFilename = "";
+    snapshotLightbox.classList.add("hidden");
+    lightboxImg.removeAttribute("src");
+  }
+
+  function stepLightbox(delta) {
+    if (!lightboxOpen || snapshotsList.length <= 1) {
+      return;
+    }
+    const next = lightboxIndex + delta;
+    if (next < 0 || next >= snapshotsList.length) {
+      return;
+    }
+    lightboxIndex = next;
+    lightboxFilename = snapshotsList[next].filename;
+    renderLightbox();
+  }
+
+  function renderSnapshotsGrid() {
+    updateSnapshotsBadge();
+    syncSelectionBar();
+
+    snapshotsGrid.textContent = "";
+    if (!snapshotsList.length) {
+      const p = document.createElement("p");
+      p.className = "empty-state";
+      p.textContent = t("snapshots.empty");
+      snapshotsGrid.appendChild(p);
+      return;
+    }
+
+    const selectLabel = t("snapshots.select_one");
+    const deleteLabel = t("snapshots.delete_one");
+    const viewLabel = t("snapshots.view_one");
+
+    snapshotsList.forEach(function (item, idx) {
+      const isSelected = selectedSnapshots.has(item.filename);
+      const stamp = formatSnapshotStamp(item.filename);
+
+      const card = document.createElement("div");
+      card.className = isSelected ? "snapshot-card selected" : "snapshot-card";
+
+      // Top-left selection checkbox overlay
+      const selectWrap = document.createElement("label");
+      selectWrap.className = "snapshot-select-wrap";
+      selectWrap.title = selectLabel;
+      selectWrap.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+      });
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "snapshot-select-input";
+      checkbox.checked = isSelected;
+      checkbox.setAttribute("aria-label", selectLabel + " " + stamp);
+      checkbox.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+      });
+      checkbox.addEventListener("change", function () {
+        if (checkbox.checked) {
+          selectedSnapshots.add(item.filename);
+        } else {
+          selectedSnapshots.delete(item.filename);
+        }
+        card.classList.toggle("selected", checkbox.checked);
+        syncSelectionBar();
+      });
+
+      const checkIndicator = document.createElement("span");
+      checkIndicator.className = "snapshot-check-indicator";
+      checkIndicator.setAttribute("aria-hidden", "true");
+      checkIndicator.textContent = "✓";
+
+      selectWrap.appendChild(checkbox);
+      selectWrap.appendChild(checkIndicator);
+
+      // Top-right instant delete × button
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "snapshot-delete-btn";
+      delBtn.textContent = "×";
+      delBtn.title = deleteLabel;
+      delBtn.setAttribute("aria-label", deleteLabel + " " + stamp);
+      delBtn.disabled = deletingSnapshots.has(item.filename);
+      delBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        deleteSingleSnapshot(item.filename, delBtn);
+      });
+
+      // Clickable thumbnail button opening lightbox
+      const thumbBtn = document.createElement("button");
+      thumbBtn.type = "button";
+      thumbBtn.className = "snapshot-thumb-btn";
+      thumbBtn.setAttribute("aria-label", viewLabel + " " + stamp);
+      thumbBtn.addEventListener("click", function () {
+        openLightbox(idx);
+      });
+
+      const img = document.createElement("img");
+      img.className = "snapshot-thumb";
+      img.src = item.url;
+      img.alt = stamp;
+      img.loading = "lazy";
+      thumbBtn.appendChild(img);
+
+      const meta = document.createElement("div");
+      meta.className = "snapshot-meta";
+      meta.textContent = stamp;
+
+      card.appendChild(selectWrap);
+      card.appendChild(delBtn);
+      card.appendChild(thumbBtn);
+      card.appendChild(meta);
+      snapshotsGrid.appendChild(card);
+    });
+  }
+
+  async function deleteSingleSnapshot(filename, triggerBtn) {
+    if (!filename || deletingSnapshots.has(filename)) {
+      return;
+    }
+    deletingSnapshots.add(filename);
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
+    const wasLightboxActive = lightboxOpen && lightboxFilename === filename;
+    if (wasLightboxActive) {
+      lightboxDeleteInFlight = true;
+      renderLightbox();
+    }
+
+    try {
+      await apiRequest("DELETE", "/api/snapshots/" + encodeURIComponent(filename));
+      selectedSnapshots.delete(filename);
+      const removedIdx = snapshotsList.findIndex(function (item) {
+        return item.filename === filename;
+      });
+      if (removedIdx >= 0) {
+        snapshotsList.splice(removedIdx, 1);
+      }
+
+      if (lightboxOpen) {
+        if (!snapshotsList.length) {
+          closeLightbox();
+        } else if (wasLightboxActive) {
+          lightboxIndex = Math.min(Math.max(0, removedIdx), snapshotsList.length - 1);
+          lightboxFilename = snapshotsList[lightboxIndex].filename;
+        } else {
+          const foundIdx = snapshotsList.findIndex(function (item) {
+            return item.filename === lightboxFilename;
+          });
+          if (foundIdx >= 0) {
+            lightboxIndex = foundIdx;
+          } else {
+            lightboxIndex = Math.min(lightboxIndex, snapshotsList.length - 1);
+            lightboxFilename = snapshotsList[lightboxIndex].filename;
+          }
+        }
+      }
+
+      renderSnapshotsGrid();
+      if (lightboxOpen) {
+        renderLightbox();
+      }
+      showToast(t("snapshots.deleted_one_toast"), false);
+    } catch (err) {
+      showToast(t("snapshots.delete_error", { error: err.message }), true);
+    } finally {
+      deletingSnapshots.delete(filename);
+      if (wasLightboxActive) {
+        lightboxDeleteInFlight = false;
+      }
+      if (triggerBtn && document.body.contains(triggerBtn)) {
+        triggerBtn.disabled = false;
+      }
+      if (lightboxOpen) {
+        renderLightbox();
+      }
+    }
+  }
+
+  async function deleteSelectedSnapshots() {
+    if (bulkDeleteInFlight || selectedSnapshots.size === 0) {
+      return;
+    }
+    const filenames = Array.from(selectedSnapshots);
+    bulkDeleteInFlight = true;
+    syncSelectionBar();
+    try {
+      const res = await apiRequest("POST", "/api/snapshots/delete", { filenames: filenames });
+      selectedSnapshots.clear();
+      await refreshSnapshots();
+      showToast(t("snapshots.deleted_bulk_toast", { count: res.deleted_count || 0 }), false);
+    } catch (err) {
+      showToast(t("snapshots.delete_error", { error: err.message }), true);
+    } finally {
+      bulkDeleteInFlight = false;
+      syncSelectionBar();
+    }
+  }
+
   async function refreshSnapshots() {
     try {
       const data = await apiRequest("GET", "/api/snapshots");
-      const list = data.snapshots || [];
+      const list = Array.isArray(data.snapshots) ? data.snapshots : [];
+      snapshotsList = list;
 
-      if (list.length > 0) {
-        snapshotsCountBadge.textContent = String(list.length);
-        snapshotsCountBadge.classList.remove("hidden");
-      } else {
-        snapshotsCountBadge.classList.add("hidden");
-      }
-
-      snapshotsGrid.textContent = "";
-      if (!list.length) {
-        const p = document.createElement("p");
-        p.className = "empty-state";
-        p.textContent = t("snapshots.empty");
-        snapshotsGrid.appendChild(p);
-        return;
-      }
-      list.forEach(function (item) {
-        const card = document.createElement("div");
-        card.className = "snapshot-card";
-
-        const img = document.createElement("img");
-        img.className = "snapshot-thumb";
-        img.src = item.url;
-        img.alt = "Intruder snapshot " + item.filename;
-        img.loading = "lazy";
-
-        const meta = document.createElement("div");
-        meta.className = "snapshot-meta";
-        meta.textContent = formatSnapshotStamp(item.filename);
-
-        card.appendChild(img);
-        card.appendChild(meta);
-        snapshotsGrid.appendChild(card);
+      // Prune selection entries that no longer exist on disk.
+      const validSet = new Set(
+        list.map(function (item) {
+          return item.filename;
+        })
+      );
+      Array.from(selectedSnapshots).forEach(function (name) {
+        if (!validSet.has(name)) {
+          selectedSnapshots.delete(name);
+        }
       });
+
+      // Keep lightbox synchronized across background refreshes.
+      if (lightboxOpen) {
+        if (!snapshotsList.length) {
+          closeLightbox();
+        } else {
+          const matchIdx = snapshotsList.findIndex(function (item) {
+            return item.filename === lightboxFilename;
+          });
+          if (matchIdx >= 0) {
+            lightboxIndex = matchIdx;
+          } else {
+            lightboxIndex = Math.min(Math.max(0, lightboxIndex), snapshotsList.length - 1);
+            lightboxFilename = snapshotsList[lightboxIndex].filename;
+          }
+          renderLightbox();
+        }
+      }
+
+      renderSnapshotsGrid();
     } catch (err) {
       showToast(t("snapshots.load_error", { error: err.message }), true);
     }
@@ -1944,12 +2280,93 @@
 
   refreshSnapsBtn.addEventListener("click", refreshSnapshots);
 
+  if (snapsSelectAllBtn) {
+    snapsSelectAllBtn.addEventListener("click", function () {
+      if (selectedSnapshots.size === snapshotsList.length && snapshotsList.length > 0) {
+        selectedSnapshots.clear();
+      } else {
+        snapshotsList.forEach(function (item) {
+          selectedSnapshots.add(item.filename);
+        });
+      }
+      renderSnapshotsGrid();
+    });
+  }
+
+  if (snapsDeleteSelectedBtn) {
+    snapsDeleteSelectedBtn.addEventListener("click", deleteSelectedSnapshots);
+  }
+
+  if (snapsCancelSelectBtn) {
+    snapsCancelSelectBtn.addEventListener("click", function () {
+      selectedSnapshots.clear();
+      renderSnapshotsGrid();
+    });
+  }
+
+  if (lightboxPrevBtn) {
+    lightboxPrevBtn.addEventListener("click", function () {
+      stepLightbox(-1);
+    });
+  }
+
+  if (lightboxNextBtn) {
+    lightboxNextBtn.addEventListener("click", function () {
+      stepLightbox(1);
+    });
+  }
+
+  if (lightboxDeleteBtn) {
+    lightboxDeleteBtn.addEventListener("click", function () {
+      if (lightboxOpen && lightboxFilename) {
+        deleteSingleSnapshot(lightboxFilename, lightboxDeleteBtn);
+      }
+    });
+  }
+
+  if (lightboxCloseBtn) {
+    lightboxCloseBtn.addEventListener("click", closeLightbox);
+  }
+
+  if (snapshotLightbox) {
+    snapshotLightbox.addEventListener("click", function (ev) {
+      if (ev.target === snapshotLightbox) {
+        closeLightbox();
+      }
+    });
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    if (!lightboxOpen) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeLightbox();
+    } else if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      stepLightbox(-1);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      stepLightbox(1);
+    } else if (ev.key === "Delete") {
+      ev.preventDefault();
+      if (lightboxFilename && !lightboxDeleteInFlight) {
+        deleteSingleSnapshot(lightboxFilename, lightboxDeleteBtn);
+      }
+    }
+  });
+
   clearSnapsBtn.addEventListener("click", async function () {
     if (!window.confirm(t("snapshots.clear_confirm"))) {
       return;
     }
     try {
       const res = await apiRequest("DELETE", "/api/snapshots");
+      selectedSnapshots.clear();
+      if (lightboxOpen) {
+        closeLightbox();
+      }
       await refreshSnapshots();
       showToast(t("snapshots.cleared_toast", { count: res.deleted || 0 }), false);
     } catch (err) {

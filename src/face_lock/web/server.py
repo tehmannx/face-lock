@@ -520,6 +520,23 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.controller.cancel_enrollment())
                 return
 
+            if path == "/api/snapshots/delete":
+                body = self._read_json_body(required=True)
+                if body is None:
+                    return
+                filenames = body.get("filenames")
+                if not isinstance(filenames, list):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Field 'filenames' must be a non-empty list of strings."},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.server.controller.delete_snapshots(filenames),
+                )
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
         except ConfigError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -574,6 +591,13 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/snapshots":
                 deleted = self.server.controller.clear_snapshots()
                 self._send_json(HTTPStatus.OK, {"deleted": deleted})
+                return
+
+            if path.startswith("/api/snapshots/"):
+                raw_name = path[len("/api/snapshots/") :]
+                decoded_name = urllib.parse.unquote(raw_name)
+                result = self.server.controller.delete_snapshot(decoded_name)
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})

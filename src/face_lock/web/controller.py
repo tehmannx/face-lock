@@ -76,6 +76,7 @@ ENROLLMENT_CENTER_CAPTURE_TOLERANCE: float = 0.18
 ENROLLMENT_TURN_THRESHOLD: float = 0.10
 ENROLLMENT_PREVIEW_MAX_WIDTH: int = 640
 SNAPSHOT_FILENAME_RE = re.compile(r"^intruder_\d{8}_\d{6}_\d{6}\.jpg$")
+MAX_BULK_DELETE_SNAPSHOTS = 200
 EVENT_HISTORY_LIMIT = 25
 
 
@@ -1294,22 +1295,44 @@ class FaceLockController:
     # Intruder Snapshots (strict filename & path-traversal validation)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_valid_snapshot_filename(filename: Any) -> bool:
+        if not isinstance(filename, str) or not filename:
+            return False
+        if "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename:
+            return False
+        return bool(SNAPSHOT_FILENAME_RE.match(filename))
+
+    def _resolve_snapshot_path(self, filename: str) -> Path | None:
+        """Strictly validate ``filename`` and resolve it inside ``snapshots_dir``."""
+        if not self._is_valid_snapshot_filename(filename):
+            return None
+
+        candidate = self._snapshots_dir / filename
+        if candidate.is_symlink():
+            return None
+
+        try:
+            base_resolved = self._snapshots_dir.resolve()
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+
+        if resolved.parent != base_resolved:
+            return None
+        return resolved
+
     def list_snapshots(self) -> list[dict[str, Any]]:
         """List stored intruder snapshots newest-first."""
         if not self._snapshots_dir.is_dir():
             return []
-        base_resolved = self._snapshots_dir.resolve()
         items: list[dict[str, Any]] = []
         for entry in self._snapshots_dir.iterdir():
-            if not SNAPSHOT_FILENAME_RE.match(entry.name):
-                continue
-            if entry.is_symlink() or not entry.is_file():
+            resolved = self._resolve_snapshot_path(entry.name)
+            if resolved is None or not resolved.is_file():
                 continue
             try:
-                resolved = entry.resolve()
-                if not resolved.is_relative_to(base_resolved):
-                    continue
-                stat_res = entry.stat()
+                stat_res = resolved.stat()
             except OSError:
                 continue
             items.append(
@@ -1325,45 +1348,100 @@ class FaceLockController:
 
     def read_snapshot_bytes(self, filename: str) -> bytes:
         """Strictly validate ``filename`` against traversal/symlinks and return JPEG bytes."""
-        if not SNAPSHOT_FILENAME_RE.match(filename):
+        if not self._is_valid_snapshot_filename(filename):
             raise ControllerError("Invalid snapshot filename.", status_code=400)
 
-        candidate = self._snapshots_dir / filename
-        if candidate.is_symlink():
+        resolved = self._resolve_snapshot_path(filename)
+        if resolved is None or not resolved.is_file():
             raise ControllerError("Snapshot not found.", status_code=404)
-        if not candidate.is_file():
-            raise ControllerError("Snapshot not found.", status_code=404)
-
-        try:
-            base_resolved = self._snapshots_dir.resolve()
-            resolved = candidate.resolve()
-        except OSError as exc:
-            raise ControllerError("Snapshot not found.", status_code=404) from exc
-
-        if not resolved.is_relative_to(base_resolved):
-            raise ControllerError("Invalid snapshot path.", status_code=400)
 
         try:
             return resolved.read_bytes()
         except OSError as exc:
             raise ControllerError("Snapshot not found.", status_code=404) from exc
 
+    def delete_snapshot(self, filename: str) -> dict[str, Any]:
+        """Validate ``filename`` and delete a single stored intruder snapshot."""
+        if not self._is_valid_snapshot_filename(filename):
+            raise ControllerError("Invalid snapshot filename.", status_code=400)
+
+        resolved = self._resolve_snapshot_path(filename)
+        if resolved is None or not resolved.is_file():
+            raise ControllerError("Snapshot not found.", status_code=404)
+
+        try:
+            resolved.unlink()
+        except FileNotFoundError as exc:
+            raise ControllerError("Snapshot not found.", status_code=404) from exc
+        except OSError as exc:
+            raise ControllerError(f"Failed to delete snapshot: {exc}", status_code=500) from exc
+
+        remaining = len(self.list_snapshots())
+        self._record_event("snapshot_deleted", f"Deleted intruder snapshot {filename}.")
+        return {"ok": True, "deleted": filename, "remaining": remaining}
+
+    def delete_snapshots(self, filenames: list[str]) -> dict[str, Any]:
+        """Validate and bulk-delete up to ``MAX_BULK_DELETE_SNAPSHOTS`` snapshots."""
+        if not isinstance(filenames, list) or len(filenames) == 0:
+            raise ControllerError(
+                "Field 'filenames' must be a non-empty list of valid snapshot names.",
+                status_code=400,
+            )
+        if len(filenames) > MAX_BULK_DELETE_SNAPSHOTS:
+            raise ControllerError(
+                f"Cannot delete more than {MAX_BULK_DELETE_SNAPSHOTS} snapshots per request.",
+                status_code=400,
+            )
+
+        unique_names: list[str] = []
+        seen: set[str] = set()
+        for name in filenames:
+            if not self._is_valid_snapshot_filename(name):
+                raise ControllerError("Invalid snapshot filename in list.", status_code=400)
+            if name not in seen:
+                seen.add(name)
+                unique_names.append(name)
+
+        deleted: list[str] = []
+        for name in unique_names:
+            resolved = self._resolve_snapshot_path(name)
+            if resolved is None or not resolved.is_file():
+                continue
+            try:
+                resolved.unlink()
+                deleted.append(name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ControllerError(
+                    f"Failed to delete snapshot {name}: {exc}", status_code=500
+                ) from exc
+
+        remaining = len(self.list_snapshots())
+        if deleted:
+            self._record_event(
+                "snapshots_deleted",
+                f"Deleted {len(deleted)} intruder snapshot(s).",
+                deleted_count=len(deleted),
+            )
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "deleted_count": len(deleted),
+            "remaining": remaining,
+        }
+
     def clear_snapshots(self) -> int:
         """Delete all valid intruder snapshots in ``snapshots_dir``."""
         if not self._snapshots_dir.is_dir():
             return 0
-        base_resolved = self._snapshots_dir.resolve()
         deleted = 0
         for entry in self._snapshots_dir.iterdir():
-            if not SNAPSHOT_FILENAME_RE.match(entry.name):
-                continue
-            if entry.is_symlink() or not entry.is_file():
+            resolved = self._resolve_snapshot_path(entry.name)
+            if resolved is None or not resolved.is_file():
                 continue
             try:
-                resolved = entry.resolve()
-                if not resolved.is_relative_to(base_resolved):
-                    continue
-                entry.unlink()
+                resolved.unlink()
                 deleted += 1
             except OSError:
                 continue
