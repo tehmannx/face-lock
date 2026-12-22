@@ -91,8 +91,11 @@ def run_ui_app(
     tray_ref: list[FaceLockTray] = []
 
     def _on_status_change() -> None:
-        if tray_ref:
-            tray_ref[0].refresh()
+        try:
+            tray = tray_ref[0]
+        except IndexError:
+            return
+        tray.refresh()
 
     try:
         controller = FaceLockController(
@@ -133,8 +136,11 @@ def run_ui_app(
         if shutdown_event.is_set():
             return
         shutdown_event.set()
-        if tray_ref:
-            tray_ref[0].stop()
+        try:
+            tray = tray_ref[0]
+        except IndexError:
+            return
+        tray.stop()
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = (
@@ -158,6 +164,7 @@ def run_ui_app(
                 tray.run()
                 tray_started = True
             except Exception as exc:
+                tray_ref.clear()
                 logger.warning(
                     "System tray unavailable (%s: %s); falling back to headless mode.",
                     type(exc).__name__,

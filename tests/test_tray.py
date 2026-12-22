@@ -398,3 +398,85 @@ def test_tray_run_handles_ctrl_c_via_windows_console_handler_idempotently(
         assert unregistered == registered
     finally:
         controller.shutdown()
+
+
+def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-007: When tray.run() fails, run_ui_app clears tray_ref so refresh()/stop() stop firing."""
+    import threading
+
+    from face_lock import app as app_mod
+
+    refresh_calls: list[str] = []
+    stop_calls: list[str] = []
+    created_controller: list[FaceLockController] = []
+    quit_callbacks: list[Any] = []
+    headless_entered = threading.Event()
+
+    class _FailingTray:
+        def __init__(self, controller: Any, url: str, on_quit: Any = None) -> None:
+            if on_quit is not None:
+                quit_callbacks.append(on_quit)
+
+        def run(self) -> None:
+            raise RuntimeError("No X11 display available")
+
+        def refresh(self) -> None:
+            refresh_calls.append("refresh")
+
+        def stop(self) -> None:
+            stop_calls.append("stop")
+
+    orig_controller_cls = app_mod.FaceLockController
+
+    def fake_controller(*args: Any, **kwargs: Any) -> FaceLockController:
+        kwargs["recognizer"] = _FakeRecognizer()
+        kwargs["locker"] = _FakeLocker()
+        kwargs["camera_factory"] = lambda _idx: _FakeCamera()
+        kwargs["annotate_preview"] = False
+        ctrl = orig_controller_cls(*args, **kwargs)
+        created_controller.append(ctrl)
+        return ctrl
+
+    orig_warning = app_mod.logger.warning
+
+    def spy_warning(msg: str, *args: Any, **kwargs: Any) -> None:
+        orig_warning(msg, *args, **kwargs)
+        if "falling back to headless mode" in msg:
+            headless_entered.set()
+
+    monkeypatch.setattr(app_mod, "load_dotenv", lambda: None)
+    monkeypatch.setattr(app_mod, "FaceLockTray", _FailingTray)
+    monkeypatch.setattr(app_mod, "FaceLockController", fake_controller)
+    monkeypatch.setattr(app_mod.logger, "warning", spy_warning)
+
+    def trigger_status_and_shutdown() -> None:
+        assert headless_entered.wait(timeout=5.0)
+        ctrl = created_controller[0]
+        # Invoke status listener both synchronously and via async controller update.
+        assert ctrl._on_status_change is not None
+        ctrl._on_status_change()
+        ctrl.update_config({"language": "fr"})
+        # Trigger clean shutdown via _request_shutdown (also checks tray_ref is cleared).
+        assert quit_callbacks
+        quit_callbacks[0]()
+
+    driver = threading.Thread(target=trigger_status_and_shutdown, daemon=True)
+    driver.start()
+
+    rc = app_mod.run_ui_app(
+        port=0,
+        open_browser=False,
+        enable_tray=True,
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    driver.join(timeout=5.0)
+
+    assert rc == 0
+    assert headless_entered.is_set()
+    assert refresh_calls == []
+    assert stop_calls == []

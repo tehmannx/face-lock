@@ -283,15 +283,27 @@ class AppConfig:
         return cls(**kwargs)
 
 
-def load_config(
+@dataclass(frozen=True)
+class LoadedConfig:
+    """Resolved runtime config alongside persisted JSON Telegram values and env flags."""
+
+    config: AppConfig
+    persisted_telegram_token: str
+    persisted_telegram_chat_id: str
+    tg_token_from_env: bool
+    tg_chat_id_from_env: bool
+
+
+def load_config_with_sources(
     path: Path = DEFAULT_CONFIG_PATH,
     *,
     env: Mapping[str, str] | None = None,
-) -> AppConfig:
-    """Load ``AppConfig`` from ``path`` (if present) and apply env-var overrides.
+) -> LoadedConfig:
+    """Load ``AppConfig`` from ``path`` and apply env-var overrides while tracking sources.
 
     Non-empty ``FACEGUARD_TG_TOKEN`` and ``FACEGUARD_TG_CHAT_ID`` environment
-    variables override the corresponding JSON fields.
+    variables override the corresponding runtime fields without mutating the
+    tracked persisted JSON values.
     """
     if path.exists():
         try:
@@ -302,16 +314,40 @@ def load_config(
     else:
         config = AppConfig()
 
+    persisted_token = config.telegram_token
+    persisted_chat_id = config.telegram_chat_id
+
     environ = os.environ if env is None else env
     env_token = environ.get(ENV_TG_TOKEN, "").strip()
     env_chat_id = environ.get(ENV_TG_CHAT_ID, "").strip()
+    tg_token_from_env = bool(env_token)
+    tg_chat_id_from_env = bool(env_chat_id)
     if env_token:
         config.telegram_token = env_token
     if env_chat_id:
         config.telegram_chat_id = env_chat_id
 
     config.validate()
-    return config
+    return LoadedConfig(
+        config=config,
+        persisted_telegram_token=persisted_token,
+        persisted_telegram_chat_id=persisted_chat_id,
+        tg_token_from_env=tg_token_from_env,
+        tg_chat_id_from_env=tg_chat_id_from_env,
+    )
+
+
+def load_config(
+    path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> AppConfig:
+    """Load ``AppConfig`` from ``path`` (if present) and apply env-var overrides.
+
+    Non-empty ``FACEGUARD_TG_TOKEN`` and ``FACEGUARD_TG_CHAT_ID`` environment
+    variables override the corresponding JSON fields.
+    """
+    return load_config_with_sources(path, env=env).config
 
 
 def save_config(config: AppConfig, path: Path = DEFAULT_CONFIG_PATH) -> Path:

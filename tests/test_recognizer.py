@@ -396,3 +396,63 @@ def test_dlib_calls_are_serialized_across_concurrent_threads() -> None:
     assert errors == []
     assert total_calls == 18
     assert max_in_flight == 1
+
+
+def test_confirm_full_res_clahe_catches_backlit_intruder_only_and_backlit_shoulder_surfer() -> None:
+    """QA-001: CLAHE rescue in confirm_full_res() classifies both owner and unknown faces."""
+    owner_vec = np.zeros(128, dtype=np.float64)
+    intruder_vec = np.ones(128, dtype=np.float64)
+    known = np.zeros((1, 128), dtype=np.float64)
+
+    grad = np.linspace(20, 40, 100, dtype=np.uint8)
+    frame_bgr = np.broadcast_to(grad[:, None, None], (100, 100, 3)).copy()
+    owner_box = (5, 35, 35, 5)
+    intruder_box = (55, 95, 95, 55)
+
+    # Case 1: Backlit intruder ONLY (raw full-res sees 0 faces, CLAHE rescues intruder).
+    intruder_encode_stds: list[float] = []
+
+    class _BacklitIntruderOnlyBackend:
+        def face_locations(self, rgb, model="hog"):
+            if float(rgb.std()) <= 8.0:
+                return []
+            return [intruder_box]
+
+        def face_encodings(self, rgb, locations):
+            intruder_encode_stds.append(float(rgb.std()))
+            return [intruder_vec for _ in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec_intruder = FaceRecognizer(backend=_BacklitIntruderOnlyBackend(), detect_scale=0.5)
+    assert rec_intruder.confirm_full_res(
+        frame_bgr, known, 0.55, require_no_owner=True
+    ) == (True, False)
+    assert intruder_encode_stds and all(std <= 8.0 for std in intruder_encode_stds)
+
+    # Case 2: Lit owner + backlit shoulder-surfer (raw sees owner only, CLAHE rescues surfer).
+    surf_encode_stds: list[float] = []
+
+    class _BacklitShoulderSurferBackend:
+        def face_locations(self, rgb, model="hog"):
+            if float(rgb.std()) <= 8.0:
+                return [owner_box]
+            return [owner_box, intruder_box]
+
+        def face_encodings(self, rgb, locations):
+            surf_encode_stds.append(float(rgb.std()))
+            return [owner_vec if loc == owner_box else intruder_vec for loc in locations]
+
+        def face_distance(self, k, e):
+            return np.linalg.norm(k - e, axis=1)
+
+    rec_surf = FaceRecognizer(backend=_BacklitShoulderSurferBackend(), detect_scale=0.5)
+    assert rec_surf.confirm_full_res(
+        frame_bgr, known, 0.55, require_no_owner=False
+    ) == (True, True)
+    # In intruder_guard (require_no_owner=True), owner is still recognized -> no lock.
+    assert rec_surf.confirm_full_res(
+        frame_bgr, known, 0.55, require_no_owner=True
+    ) == (False, True)
+    assert surf_encode_stds and all(std <= 8.0 for std in surf_encode_stds)

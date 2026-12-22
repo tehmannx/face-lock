@@ -2448,3 +2448,164 @@ def test_get_cameras_serializes_probes_and_lifecycle_opens_without_blocking_stat
     finally:
         release_probe.set()
         controller.shutdown()
+
+
+def test_env_telegram_secrets_never_persist_to_config_json_on_unrelated_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-002: Env-sourced Telegram secrets must not leak into config.json on unrelated saves."""
+    from face_lock.config import AppConfig, save_config
+
+    cfg_path = tmp_path / "config.json"
+    # Pre-seed config.json with distinct persisted values (or empty).
+    save_config(
+        AppConfig(telegram_token="", telegram_chat_id=""),
+        cfg_path,
+    )
+
+    monkeypatch.setenv(ENV_TG_TOKEN, "987654321:ENV_SECRET_TOKEN_NEVER_SAVE")
+    monkeypatch.setenv(ENV_TG_CHAT_ID, "555666777")
+
+    controller = FaceLockController(
+        config_path=cfg_path,
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        recognizer=_FakeRecognizer(),  # type: ignore[arg-type]
+        locker=_FakeLocker(),
+        camera_factory=lambda _idx: _FakeCamera(),
+        annotate_preview=False,
+    )
+    try:
+        pub = controller.get_public_config()
+        assert pub["tg_configured"] is True
+        assert pub["tg_token_set"] is True
+        assert pub["tg_token_from_env"] is True
+        assert pub["tg_chat_id_from_env"] is True
+        assert pub["tg_chat_id"] == "555666777"
+
+        # Save unrelated settings (mode, language, tolerance, interval, max_snapshots).
+        updated = controller.update_config(
+            {
+                "mode": "walk_away",
+                "language": "de",
+                "tolerance": 0.48,
+                "interval": 0.35,
+                "max_snapshots": 25,
+            }
+        )
+        assert updated["tg_token_from_env"] is True
+        assert updated["tg_chat_id_from_env"] is True
+        assert updated["tg_configured"] is True
+
+        # config.json on disk MUST NOT contain the env secrets!
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert on_disk["mode"] == "walk_away"
+        assert on_disk["language"] == "de"
+        assert on_disk["telegram_token"] == ""
+        assert on_disk["telegram_chat_id"] == ""
+
+        # Explicitly supplying tg_token persists ONLY the token and flips tg_token_from_env.
+        after_tok = controller.update_config({"tg_token": "111222333:USER_EXPLICIT_TOKEN"})
+        assert after_tok["tg_token_from_env"] is False
+        assert after_tok["tg_chat_id_from_env"] is True
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert on_disk["telegram_token"] == "111222333:USER_EXPLICIT_TOKEN"
+        assert on_disk["telegram_chat_id"] == ""
+
+        # Explicitly supplying tg_chat_id persists chat_id and flips tg_chat_id_from_env.
+        after_chat = controller.update_config({"tg_chat_id": "123123"})
+        assert after_chat["tg_chat_id_from_env"] is False
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert on_disk["telegram_chat_id"] == "123123"
+
+        # clear_tg_token clears persisted token as well.
+        after_clear = controller.update_config({"clear_tg_token": True})
+        assert after_clear["tg_token_set"] is False
+        assert after_clear["tg_token_from_env"] is False
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert on_disk["telegram_token"] == ""
+    finally:
+        controller.shutdown()
+
+
+def test_get_with_body_rejected_with_400_connection_close_and_handler_timeout(
+    web_env: dict[str, Any],
+) -> None:
+    """QA-004: GET with Content-Length > 0 or Transfer-Encoding returns 400+close; timeout=15.0."""
+    from face_lock.web.server import FaceLockRequestHandler
+
+    assert FaceLockRequestHandler.timeout == 15.0
+
+    port = web_env["port"]
+
+    # 1. GET /api/status with Content-Length: 10 -> 400 + Connection: close.
+    st, hdrs, body = _raw_request(
+        port,
+        "GET",
+        "/api/status",
+        headers={"Host": f"127.0.0.1:{port}", "Content-Length": "10"},
+        body=b"0123456789",
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert "GET" in json.loads(body)["error"]
+
+    # 2. GET /api/status with Transfer-Encoding: chunked -> 400 + Connection: close.
+    st, hdrs, body = _raw_request(
+        port,
+        "GET",
+        "/api/status",
+        headers={"Host": f"127.0.0.1:{port}", "Transfer-Encoding": "chunked"},
+        body=b"0\r\n\r\n",
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert "GET" in json.loads(body)["error"]
+
+    # 3. Normal GET /api/status (and Content-Length: 0) still succeeds cleanly.
+    st, _, _ = _raw_request(
+        port,
+        "GET",
+        "/api/status",
+        headers={"Host": f"127.0.0.1:{port}", "Content-Length": "0"},
+    )
+    assert st == 200
+
+
+def test_post_settings_updates_running_engine_interval_and_max_snapshots(
+    web_env: dict[str, Any],
+) -> None:
+    """QA-005: POST /api/settings live-updates interval & max_snapshots on armed MonitorEngine."""
+    from face_lock.storage import save_encodings
+
+    port = web_env["port"]
+    controller: FaceLockController = web_env["controller"]
+    recognizer: _FakeRecognizer = web_env["recognizer"]
+    enc_path: Path = web_env["tmp_path"] / "encodings.npz"
+    save_encodings([recognizer.owner_vec.copy()], path=enc_path)
+
+    st, _, _ = _raw_request(
+        port, "POST", "/api/arm", headers=_auth_headers(web_env), body=b"{}"
+    )
+    assert st == 200
+    engine = controller._engine
+    assert engine is not None
+    assert engine.get_status().running is True
+
+    st, _, body = _raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        headers=_auth_headers(web_env),
+        body=json.dumps({"interval": 0.42, "max_snapshots": 12}).encode(),
+    )
+    assert st == 200
+    parsed = json.loads(body)
+    assert parsed["interval"] == 0.42
+    assert parsed["max_snapshots"] == 12
+
+    # Same running engine instance updated in-place (no disarm/re-arm required).
+    assert controller._engine is engine
+    assert engine._config.interval == 0.42
+    assert engine._snapshot_store.max_snapshots == 12

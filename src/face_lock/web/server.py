@@ -106,6 +106,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
     server: FaceLockHTTPServer
     protocol_version = "HTTP/1.1"
+    timeout = 15.0
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.debug("HTTP %s - %s", self.address_string(), format % args)
@@ -192,12 +193,12 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _reject_unexpected_body(self) -> bool:
-        """Reject unexpected request bodies on DELETE to prevent keep-alive desync."""
+        """Reject unexpected request bodies on GET/DELETE to prevent keep-alive desync."""
         transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
         if transfer_encoding:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": "Request body is not allowed on DELETE."},
+                {"error": f"Request body is not allowed on {self.command}."},
             )
             return False
 
@@ -221,7 +222,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         if content_length > 0:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": "Request body is not allowed on DELETE."},
+                {"error": f"Request body is not allowed on {self.command}."},
             )
             return False
         return True
@@ -362,6 +363,8 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_host():
+            return
+        if not self._reject_unexpected_body():
             return
 
         path = self._clean_path()
