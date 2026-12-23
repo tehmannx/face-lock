@@ -9,7 +9,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from face_lock._version import __version__ as _FALLBACK_VERSION
+from face_lock._version import __version__ as _CANONICAL_VERSION
 
 
 def is_frozen() -> bool:
@@ -53,14 +53,16 @@ def resolve_bundled_resource(*parts: str) -> Path | None:
 
 
 def get_version() -> str:
-    """Return the canonical FaceLock version from package metadata or ``__version__``."""
+    """Return the canonical FaceLock version from ``face_lock._version``."""
+    if _CANONICAL_VERSION:
+        return _CANONICAL_VERSION
     try:
         dist_version = importlib.metadata.version("face-lock")
         if dist_version:
             return dist_version
     except importlib.metadata.PackageNotFoundError:
         pass
-    return _FALLBACK_VERSION
+    return "0.0.0"
 
 
 def run_internal_camera_probe(camera_index: int) -> int:
@@ -75,9 +77,9 @@ def run_internal_camera_probe(camera_index: int) -> int:
 
     cap = None
     try:
-        import cv2
+        from face_lock.camera import open_camera
 
-        cap = cv2.VideoCapture(camera_index)
+        cap = open_camera(camera_index, allow_fallback=False)
         if cap is None or not cap.isOpened():
             return 1
         ret, _ = cap.read()
@@ -120,6 +122,11 @@ def run_internal_self_test() -> int:
         if sys.platform.startswith("linux"):
             importlib.import_module("Xlib.XK")
             importlib.import_module("Xlib.support.unix_connect")
+        elif sys.platform == "win32":
+            from cv2_enumerate_cameras import enumerate_cameras  # type: ignore[import-not-found]
+
+            if not callable(enumerate_cameras):
+                raise RuntimeError("cv2_enumerate_cameras.enumerate_cameras is not callable.")
 
         _ = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
         _ = cv2.__version__

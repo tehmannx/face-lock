@@ -122,6 +122,18 @@ def _run_binary(
     )
 
 
+def _versions_match(actual: str, expected: str) -> bool:
+    """Compare version strings with PEP 440 canonical normalization (when available)."""
+    if actual == expected:
+        return True
+    try:
+        from packaging.version import InvalidVersion, Version
+
+        return str(Version(actual)) == str(Version(expected))
+    except (ImportError, InvalidVersion):
+        return False
+
+
 def verify_binary_cli(
     binary: Path,
     *,
@@ -147,7 +159,7 @@ def verify_binary_cli(
             else expected_version
         )
         actual_version = version_out.removeprefix("FaceLock ").strip()
-        if actual_version != normalized_expected:
+        if not _versions_match(actual_version, normalized_expected):
             raise AssertionError(
                 f"--version mismatch: binary reported {actual_version!r} "
                 f"(stdout={ver_proc.stdout!r}), expected {normalized_expected!r}"

@@ -249,8 +249,18 @@ def build_pyinstaller_command(
         "face_recognition_models",
     ]
 
-    if normalize_os_tag(platform_name) == "linux":
+    os_tag = normalize_os_tag(platform_name)
+    if os_tag == "linux":
         cmd.extend(["--collect-submodules", "Xlib"])
+    elif os_tag == "windows":
+        cmd.extend(
+            [
+                "--collect-submodules",
+                "cv2_enumerate_cameras",
+                "--collect-binaries",
+                "cv2_enumerate_cameras",
+            ]
+        )
 
     for spec in collect_data_specs(repo_root, models_dir, platform_name=platform_name):
         cmd.extend(["--add-data", spec])
