@@ -24,41 +24,52 @@ LANGUAGE_LABELS: dict[str, str] = {
     "it": "Italiano",
 }
 
+_WINDOWS_CRT_LANGUAGE_MAP: dict[str, str] = {
+    "english": "en",
+    "spanish": "es",
+    "german": "de",
+    "french": "fr",
+    "portuguese": "pt",
+    "italian": "it",
+}
+
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
-def normalize_language(code: str | None) -> str:
-    """Normalize a BCP-47 / POSIX locale tag (e.g. ``es-ES``, ``pt_BR``) to a supported code."""
+def _parse_supported_language(code: str | None) -> str | None:
+    """Parse a BCP-47, POSIX, or Windows CRT locale name to a supported code, or ``None``."""
     if not isinstance(code, str):
-        return "en"
+        return None
     cleaned = code.strip().lower().replace("_", "-")
     if not cleaned or cleaned in ("auto", "c", "posix"):
-        return "en"
-    # Strip encoding/modifier suffixes such as "de-de.utf-8" or "fr-fr@euro".
+        return None
+    # Strip encoding/modifier suffixes such as "de-de.utf-8", "es@valencia", or "fr-fr@euro".
     cleaned = cleaned.split(".", 1)[0].split("@", 1)[0]
     primary = cleaned.split("-", 1)[0]
     if primary in SUPPORTED_LANGUAGES:
         return primary
-    return "en"
+    return _WINDOWS_CRT_LANGUAGE_MAP.get(primary)
+
+
+def normalize_language(code: str | None) -> str:
+    """Normalize a BCP-47, POSIX, or Windows CRT locale tag to a supported code."""
+    return _parse_supported_language(code) or "en"
 
 
 def detect_system_language() -> str:
     """Detect the OS language safely via ``locale.getlocale()``, falling back to ``'en'``."""
     try:
         loc_code, _ = locale.getlocale()
-        if loc_code:
-            primary = loc_code.strip().lower().replace("_", "-").split(".", 1)[0].split("-", 1)[0]
-            if primary in SUPPORTED_LANGUAGES:
-                return primary
+        parsed = _parse_supported_language(loc_code)
+        if parsed is not None:
+            return parsed
     except Exception:
         pass
 
     for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            primary = raw.lower().replace("_", "-").split(".", 1)[0].split("-", 1)[0]
-            if primary in SUPPORTED_LANGUAGES:
-                return primary
+        parsed = _parse_supported_language(os.environ.get(env_key))
+        if parsed is not None:
+            return parsed
     return "en"
 
 

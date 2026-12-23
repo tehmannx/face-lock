@@ -491,3 +491,41 @@ def test_run_ui_app_clears_tray_ref_when_tray_run_raises(
     assert headless_entered.is_set()
     assert refresh_calls == []
     assert stop_calls == []
+
+
+def test_tray_allows_disarm_from_camera_error_state() -> None:
+    """QA-001: Tray offers Stop Protection and disarms cleanly during camera_error."""
+    calls: list[str] = []
+
+    class _CameraErrorController:
+        def get_resolved_language(self) -> str:
+            return "en"
+
+        def get_status(self) -> dict[str, Any]:
+            return {
+                "state": "camera_error",
+                "armed": False,
+                "running": True,
+                "camera_state": "error",
+                "mode": "intruder_guard",
+            }
+
+        def arm(self) -> dict[str, Any]:
+            calls.append("arm")
+            return self.get_status()
+
+        def disarm(self) -> dict[str, Any]:
+            calls.append("disarm")
+            return {"state": "disarmed", "armed": False}
+
+    tray = FaceLockTray(
+        _CameraErrorController(),  # type: ignore[arg-type]
+        "http://127.0.0.1:8765",
+        pystray_module=_FakePystray,
+    )
+    tray.build_icon()
+
+    assert tray.toggle_arm_label() == "Stop Protection"
+    tray.handle_toggle_arm()
+    assert calls == ["disarm"]
+    assert tray._icon.updated_menu == 1

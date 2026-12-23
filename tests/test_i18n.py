@@ -12,6 +12,7 @@ from face_lock.config import AppConfig, ConfigError
 from face_lock.i18n import (
     LANGUAGE_LABELS,
     SUPPORTED_LANGUAGES,
+    detect_system_language,
     load_translations,
     normalize_language,
     translate,
@@ -117,3 +118,55 @@ def test_config_default_owner_grace_and_language_validation() -> None:
 
     with pytest.raises(ConfigError, match="Unsupported language"):
         AppConfig(language="zz")
+
+
+@pytest.mark.parametrize(
+    ("raw_code", "expected"),
+    [
+        ("English_United States", "en"),
+        ("Spanish_Spain", "es"),
+        ("Spanish_Mexico.1252", "es"),
+        ("German_Germany", "de"),
+        ("French_France", "fr"),
+        ("Portuguese_Brazil.1252", "pt"),
+        ("Italian_Italy", "it"),
+        ("spanish", "es"),
+        ("GERMAN", "de"),
+        ("es@valencia", "es"),
+        ("de_DE@euro", "de"),
+        ("fr_FR.UTF-8@euro", "fr"),
+        ("it_IT@euro.UTF-8", "it"),
+    ],
+)
+def test_normalize_language_supports_windows_crt_names_and_posix_modifiers(
+    raw_code: str, expected: str
+) -> None:
+    """QA-004: Windows CRT locale names and POSIX @modifiers normalize cleanly."""
+    assert normalize_language(raw_code) == expected
+
+
+def test_detect_system_language_handles_windows_crt_and_posix_modifiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-004: detect_system_language() routes getlocale() and env vars through shared parser."""
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # Windows CRT locale name from locale.getlocale()
+    monkeypatch.setattr("face_lock.i18n.locale.getlocale", lambda: ("German_Germany", "1252"))
+    assert detect_system_language() == "de"
+
+    monkeypatch.setattr("face_lock.i18n.locale.getlocale", lambda: ("Spanish_Spain", "1252"))
+    assert detect_system_language() == "es"
+
+    # POSIX @modifier from locale.getlocale()
+    monkeypatch.setattr("face_lock.i18n.locale.getlocale", lambda: ("es@valencia", "UTF-8"))
+    assert detect_system_language() == "es"
+
+    # When getlocale() is C/unsupported, falls back to env vars with Windows CRT or @modifier.
+    monkeypatch.setattr("face_lock.i18n.locale.getlocale", lambda: ("C", None))
+    monkeypatch.setenv("LANG", "fr_FR@euro")
+    assert detect_system_language() == "fr"
+
+    monkeypatch.setenv("LC_ALL", "Portuguese_Brazil.1252")
+    assert detect_system_language() == "pt"

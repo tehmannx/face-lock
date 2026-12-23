@@ -214,7 +214,7 @@ class TestLinuxScreenLocker:
         # Fallback to gnome-screensaver-command -q (never calling xdg-screensaver status).
         def fake_gnome(cmd, **kwargs):
             assert kwargs["shell"] is False
-            assert kwargs["timeout"] == 5.0
+            assert 0 < kwargs["timeout"] <= 1.5
             assert cmd[0] != "xdg-screensaver"
             if cmd[0] == "loginctl":
                 assert cmd[2] == "auto"
@@ -284,6 +284,44 @@ class TestLinuxScreenLocker:
         monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_run)
         assert LinuxScreenLocker().is_screen_locked() is True
         assert probed == ["loginctl", "gnome-screensaver-command"]
+
+    def test_is_screen_locked_bounds_cumulative_timeout_and_breaks_at_deadline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QA-002: Combined unlock probes obey min(timeout, 3.5)s deadline and <=1.5s per probe."""
+        now = [100.0]
+        seen: list[tuple[str, float]] = []
+
+        def fake_monotonic() -> float:
+            return now[0]
+
+        def fake_run(cmd, **kwargs):
+            t = float(kwargs["timeout"])
+            seen.append((cmd[0], round(t, 4)))
+            # Simulate each probe consuming its entire allotted timeout.
+            now[0] += t
+            raise subprocess.TimeoutExpired(cmd, timeout=t)
+
+        monkeypatch.setattr("face_lock.lockers.linux.time.monotonic", fake_monotonic)
+        monkeypatch.setattr("face_lock.lockers.linux.subprocess.run", fake_run)
+
+        # Default timeout=5.0 -> shared deadline capped at 3.5s -> 1.5 + 1.5 + 0.5, 4th skipped.
+        assert LinuxScreenLocker(timeout=5.0).is_screen_locked() is None
+        assert seen == [
+            ("loginctl", 1.5),
+            ("gnome-screensaver-command", 1.5),
+            ("dbus-send", 0.5),
+        ]
+        assert round(sum(t for _, t in seen), 4) == 3.5
+
+        # Smaller explicit timeout=2.0 -> shared deadline 2.0s -> 1.5 + 0.5, rest skipped.
+        seen.clear()
+        now[0] = 200.0
+        assert LinuxScreenLocker(timeout=2.0).is_screen_locked() is None
+        assert seen == [
+            ("loginctl", 1.5),
+            ("gnome-screensaver-command", 0.5),
+        ]
 
 
 class TestMacOSScreenLocker:

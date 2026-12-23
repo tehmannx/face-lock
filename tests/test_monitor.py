@@ -1287,3 +1287,120 @@ def test_dispatch_alert_worker_redacts_token_on_exception(
     assert "[REDACTED]" in str(ev.details.get("error", ""))
     assert secret_token not in caplog.text
     assert "[REDACTED]" in caplog.text
+
+
+def test_last_error_clears_on_camera_error_recovery_and_lock_success(tmp_path: Path) -> None:
+    """QA-005: Stale _last_error clears on CAMERA_ERROR->ARMED recovery and successful lock."""
+    open_calls = 0
+
+    def flaky_camera_factory(_index: int) -> _FakeCamera:
+        nonlocal open_calls
+        open_calls += 1
+        # Fail first 2 opens to cross camera_error_threshold=2, then succeed.
+        return _FakeCamera(opened=(open_calls >= 3), read_ok=True)
+
+    owner_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(5, 25, 25, 5), is_known=True, min_distance=0.1),),
+        owner_present=True,
+        unknown_present=False,
+        face_count=1,
+    )
+    unknown_analysis = AnalysisResult(
+        detections=(FaceDetection(location=(5, 25, 25, 5), is_known=False, min_distance=0.9),),
+        owner_present=False,
+        unknown_present=True,
+        face_count=1,
+    )
+
+    class _SwitchableRecognizer:
+        def __init__(self) -> None:
+            self.analysis = owner_analysis
+
+        def analyze_frame(self, frame_bgr, known_encodings, tolerance) -> AnalysisResult:
+            return self.analysis
+
+        def confirm_full_res(
+            self, frame_bgr, known_encodings, tolerance, *, require_no_owner: bool = True
+        ) -> tuple[bool, bool]:
+            return (True, False)
+
+    class _FailThenSucceedLocker:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            self.calls += 1
+            if self.calls == 1:
+                return LockResult(success=False, locker="mock", error="simulated lock failure")
+            return LockResult(success=True, locker="mock", method="test")
+
+    rec = _SwitchableRecognizer()
+    locker = _FailThenSucceedLocker()
+    unlock_gate = threading.Event()
+    saw_camera_error = threading.Event()
+    recovered_to_armed = threading.Event()
+    saw_lock_failed = threading.Event()
+    saw_lock_succeeded = threading.Event()
+
+    def on_event(ev: MonitorEvent) -> None:
+        if ev.kind == "camera_error":
+            saw_camera_error.set()
+        elif ev.kind == "state_changed" and (
+            ev.details.get("old_state") == "camera_error"
+            and ev.details.get("new_state") == "armed"
+        ):
+            recovered_to_armed.set()
+        elif ev.kind == "lock_failed":
+            saw_lock_failed.set()
+        elif ev.kind == "lock_succeeded":
+            saw_lock_succeeded.set()
+
+    def unlock_waiter(stop_event: threading.Event) -> bool:
+        while not stop_event.is_set():
+            if unlock_gate.wait(timeout=0.05):
+                return True
+        return False
+
+    cfg = AppConfig(
+        mode=GuardMode.SHOULDER_SURF,
+        interval=0.01,
+        shoulder_surf_streak=1,
+        lock_cooldown=0.0,
+        camera_error_threshold=2,
+    )
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        cfg,
+        recognizer=rec,  # type: ignore[arg-type]
+        locker=locker,
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        on_event=on_event,
+        camera_factory=flaky_camera_factory,
+        unlock_waiter=unlock_waiter,
+        annotate_preview=False,
+        camera_retry_backoff=0.02,
+    )
+
+    engine.start(armed=True)
+    try:
+        assert saw_camera_error.wait(timeout=3.0)
+        assert recovered_to_armed.wait(timeout=3.0)
+        assert _wait_until(
+            lambda: engine.get_status().state == EngineState.ARMED
+            and engine.get_status().last_error == ""
+        )
+
+        # Trigger unknown face -> first lock fails (sets last_error), second succeeds (clears it).
+        rec.analysis = unknown_analysis
+        assert saw_lock_failed.wait(timeout=3.0)
+        assert saw_lock_succeeded.wait(timeout=3.0)
+        st = engine.get_status()
+        assert st.last_error == ""
+        assert st.last_lock_reason == "shoulder_surf"
+    finally:
+        unlock_gate.set()
+        engine.stop()

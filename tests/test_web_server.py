@@ -2734,3 +2734,157 @@ def test_graceful_half_close_and_drain_bounds_bytes_and_timeout(
     assert st == 400
     assert hdrs.get("connection", "").lower() == "close"
     assert "DELETE" in json.loads(body)["error"]
+
+
+def _raw_wire_http(port: int, raw_request: bytes) -> tuple[int, dict[str, str], bytes]:
+    """Send raw HTTP/1.1 bytes over loopback TCP without http.client header normalization."""
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    raw_resp = b"".join(chunks)
+    head, _, body = raw_resp.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status_code = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status_code, headers, body
+
+
+def test_rejects_duplicate_content_length_and_split_transfer_encoding(
+    web_env: dict[str, Any],
+) -> None:
+    """QA-003: Reject duplicate/malformed Content-Length and blank/split Transfer-Encoding."""
+    port = web_env["port"]
+    host = f"127.0.0.1:{port}"
+    origin = f"http://{host}"
+    cookie = f"facelock_session={web_env['session']}"
+    csrf = web_env["csrf"]
+
+    def _post_raw(extra_headers: str, body: bytes = b"{}") -> bytes:
+        return (
+            f"POST /api/config HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {origin}\r\n"
+            f"Cookie: {cookie}\r\n"
+            f"X-FaceLock-Token: {csrf}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"{extra_headers}\r\n"
+        ).encode("ascii") + body
+
+    # 1. Duplicate Content-Length on POST
+    st, hdrs, _ = _raw_wire_http(port, _post_raw("Content-Length: 2\r\nContent-Length: 2\r\n"))
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 2. Comma-separated Content-Length on POST
+    st, hdrs, _ = _raw_wire_http(port, _post_raw("Content-Length: 2, 2\r\n"))
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 3. Non-ASCII-digit Content-Length (+2, 2_0) on POST
+    for bad_cl in ("+2", "2_0", "-1", ""):
+        st, hdrs, _ = _raw_wire_http(port, _post_raw(f"Content-Length: {bad_cl}\r\n"))
+        assert st == 400
+        assert hdrs.get("connection", "").lower() == "close"
+
+    # 4. Split Transfer-Encoding with blank first value on POST
+    st, hdrs, _ = _raw_wire_http(
+        port,
+        _post_raw("Transfer-Encoding: \r\nTransfer-Encoding: chunked\r\n", b"0\r\n\r\n"),
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 5. Blank Transfer-Encoding on GET and DELETE
+    get_te = (
+        f"GET /api/status HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Transfer-Encoding: \r\n"
+        f"Transfer-Encoding: chunked\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, _ = _raw_wire_http(port, get_te)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    del_te = (
+        f"DELETE /api/snapshots HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Origin: {origin}\r\n"
+        f"Cookie: {cookie}\r\n"
+        f"X-FaceLock-Token: {csrf}\r\n"
+        f"Transfer-Encoding: \r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, _ = _raw_wire_http(port, del_te)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    # 6. Duplicate Content-Length on GET
+    get_dup_cl = (
+        f"GET /api/status HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Content-Length: 0\r\n"
+        f"Content-Length: 0\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, _ = _raw_wire_http(port, get_dup_cl)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+
+def test_unsupported_http_methods_enforce_host_and_security_headers(
+    web_env: dict[str, Any],
+) -> None:
+    """QA-007: Unsupported methods enforce Host guard, security headers, and Connection: close."""
+    port = web_env["port"]
+    valid_host = f"127.0.0.1:{port}"
+
+    for method in ("OPTIONS", "HEAD", "PATCH", "TRACE"):
+        # Valid Host -> 405 Method Not Allowed with full security headers + Connection: close.
+        raw_ok = f"{method} /api/status HTTP/1.1\r\nHost: {valid_host}\r\n\r\n".encode("ascii")
+        st, hdrs, body = _raw_wire_http(port, raw_ok)
+        assert st == 405, f"Expected 405 for {method}, got {st}"
+        assert hdrs.get("connection", "").lower() == "close"
+        assert hdrs.get("allow") == "GET, POST, PUT, DELETE"
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        assert hdrs.get("x-frame-options") == "DENY"
+        assert hdrs.get("referrer-policy") == "no-referrer"
+        assert hdrs.get("cross-origin-resource-policy") == "same-origin"
+        assert "default-src 'self'" in hdrs.get("content-security-policy", "")
+        assert hdrs.get("cache-control") == "private, no-store"
+        if method == "HEAD":
+            assert body == b""
+        else:
+            assert json.loads(body)["error"] == "Method not allowed."
+
+        # Foreign Host -> 403 Forbidden with full security headers + Connection: close.
+        raw_evil = f"{method} /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n".encode("ascii")
+        st, hdrs, body = _raw_wire_http(port, raw_evil)
+        assert st == 403, f"Expected 403 for {method} with invalid Host, got {st}"
+        assert hdrs.get("connection", "").lower() == "close"
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        assert hdrs.get("x-frame-options") == "DENY"
+        assert "default-src 'self'" in hdrs.get("content-security-policy", "")
+        if method == "HEAD":
+            assert body == b""
+
+
+def test_served_app_js_handles_camera_error_stop_and_preview_pause(
+    web_env: dict[str, Any],
+) -> None:
+    """QA-001: Served app.js treats camera_error as stoppable and stops preview polling."""
+    port = web_env["port"]
+    st, _hdrs, body = _raw_request(port, "GET", "/static/app.js")
+    assert st == 200
+    js = body.decode("utf-8")
+    assert 'st.armed || st.state === "camera_error"' in js
+    assert 'currentStatus.armed || currentStatus.state === "camera_error"' in js
+    assert 'currentStatus.camera_state === "error"' in js

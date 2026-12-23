@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 from face_lock.lockers import LockResult
 
@@ -60,12 +61,15 @@ class LinuxScreenLocker:
             error="; ".join(errors) if errors else "All Linux lock methods failed.",
         )
 
-    def _run_probe(self, cmd: list[str]) -> str | None:
+    def _run_probe(self, cmd: list[str], *, timeout: float | None = None) -> str | None:
+        probe_timeout = self._timeout if timeout is None else timeout
+        if probe_timeout <= 0:
+            return None
         try:
             result = subprocess.run(
                 cmd,
                 capture_output=True,
-                timeout=self._timeout,
+                timeout=probe_timeout,
                 check=False,
                 shell=False,
             )
@@ -78,49 +82,66 @@ class LinuxScreenLocker:
     def is_screen_locked(self) -> bool | None:
         """Query Linux desktop lock state via loginctl, gnome-screensaver, or D-Bus."""
         saw_unlocked = False
+        deadline = time.monotonic() + min(self._timeout, 3.5)
         session_id = os.environ.get("XDG_SESSION_ID", "").strip() or "auto"
-        hint = self._run_probe(
-            ["loginctl", "show-session", session_id, "-p", "LockedHint", "--value"]
-        )
-        if hint == "yes":
-            return True
-        if hint == "no":
-            saw_unlocked = True
 
-        gnome_status = self._run_probe(["gnome-screensaver-command", "-q"])
-        if gnome_status is not None:
-            if "is active" in gnome_status:
-                return True
-            if "is inactive" in gnome_status:
-                saw_unlocked = True
-
-        dbus_probes = (
+        probes: tuple[tuple[list[str], str, str, bool], ...] = (
             (
-                "org.freedesktop.ScreenSaver",
-                "/org/freedesktop/ScreenSaver",
-                "org.freedesktop.ScreenSaver.GetActive",
+                ["loginctl", "show-session", session_id, "-p", "LockedHint", "--value"],
+                "yes",
+                "no",
+                True,
             ),
             (
-                "org.gnome.ScreenSaver",
-                "/org/gnome/ScreenSaver",
-                "org.gnome.ScreenSaver.GetActive",
+                ["gnome-screensaver-command", "-q"],
+                "is active",
+                "is inactive",
+                False,
             ),
-        )
-        for dest, obj_path, method in dbus_probes:
-            reply = self._run_probe(
+            (
                 [
                     "dbus-send",
                     "--session",
                     "--print-reply=literal",
-                    f"--dest={dest}",
-                    obj_path,
-                    method,
-                ]
-            )
-            if reply is not None:
-                if "boolean true" in reply:
+                    "--dest=org.freedesktop.ScreenSaver",
+                    "/org/freedesktop/ScreenSaver",
+                    "org.freedesktop.ScreenSaver.GetActive",
+                ],
+                "boolean true",
+                "boolean false",
+                False,
+            ),
+            (
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply=literal",
+                    "--dest=org.gnome.ScreenSaver",
+                    "/org/gnome/ScreenSaver",
+                    "org.gnome.ScreenSaver.GetActive",
+                ],
+                "boolean true",
+                "boolean false",
+                False,
+            ),
+        )
+
+        for cmd, locked_marker, unlocked_marker, exact in probes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            reply = self._run_probe(cmd, timeout=min(remaining, 1.5))
+            if reply is None:
+                continue
+            if exact:
+                if reply == locked_marker:
                     return True
-                if "boolean false" in reply:
+                if reply == unlocked_marker:
+                    saw_unlocked = True
+            else:
+                if locked_marker in reply:
+                    return True
+                if unlocked_marker in reply:
                     saw_unlocked = True
 
         return False if saw_unlocked else None

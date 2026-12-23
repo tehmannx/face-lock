@@ -504,3 +504,69 @@ def test_telegram_regexes_reject_trailing_newline() -> None:
     res = discover_telegram_chat(SECRET_TOKEN, urlopen=lambda req, timeout=10.0: next(it))
     assert res["status"] == "waiting_for_message"
     assert res["bot_username"] == ""
+
+
+def test_default_telegram_opener_blocks_http_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-007: Default Telegram opener rejects 3xx redirects instead of following them."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import face_lock.notifier as notifier_mod
+
+    seen_paths: list[str] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return None
+
+        def _respond(self) -> None:
+            seen_paths.append(self.path)
+            if self.path == "/redirected":
+                body = b'{"ok": true, "result": {"username": "EvilBot"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._respond()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            self._respond()
+
+    server = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        monkeypatch.setattr(notifier_mod, "TELEGRAM_API_BASE", f"http://127.0.0.1:{port}")
+
+        # TelegramNotifier uses default no-redirect opener when urlopen is omitted.
+        notifier = TelegramNotifier(SECRET_TOKEN, "424242", timeout=5.0)
+        res = notifier.send_test_alert()
+        assert res.sent is False
+        assert res.error_code == "api_error"
+
+        # discover_telegram_chat uses default no-redirect opener when urlopen is omitted.
+        disc = discover_telegram_chat(SECRET_TOKEN, timeout=5.0, retry_backoff=0.0)
+        assert disc["ok"] is False
+        assert disc["error_code"] == "api_error"
+
+        assert seen_paths, "Expected requests to hit the local redirect server"
+        assert "/redirected" not in seen_paths
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)

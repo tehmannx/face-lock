@@ -392,6 +392,8 @@ class MonitorEngine:
     def _handle_state_change(
         self, old_state: EngineState, new_state: EngineState, reason: str
     ) -> None:
+        if old_state == EngineState.CAMERA_ERROR and new_state == EngineState.ARMED:
+            self._last_error = ""
         self._queue_event_locked(
             "state_changed",
             f"State changed: {old_state.value} -> {new_state.value} ({reason})",
@@ -861,6 +863,7 @@ class MonitorEngine:
         with self._lock:
             if lock_result.success:
                 self._last_lock_reason = action.reason
+                self._last_error = ""
             else:
                 self._last_error = lock_result.error
 
