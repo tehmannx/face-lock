@@ -18,7 +18,7 @@ from face_lock.lockers import LockResult
 from face_lock.recognizer import AnalysisResult, FaceDetection
 from face_lock.storage import load_encodings
 from face_lock.web.controller import FaceLockController
-from face_lock.web.server import FaceLockHTTPServer, create_web_server
+from face_lock.web.server import MAX_JSON_BODY_BYTES, FaceLockHTTPServer, create_web_server
 
 
 class _FakeCamera:
@@ -380,12 +380,23 @@ def test_body_size_cap_413_and_content_type_415(web_env: dict[str, Any]) -> None
     st, _, _ = _raw_request(port, "POST", "/api/config", headers=headers, body=b'{"tolerance":0.5}')
     assert st == 415
 
-    # >64 KiB JSON payload -> 413.
-    oversized = b'{"tg_chat_id":"' + (b"a" * (65 * 1024)) + b'"}'
-    st, _, _ = _raw_request(
-        port, "POST", "/api/config", headers=_auth_headers(web_env), body=oversized
-    )
-    assert st == 413
+    # >64 KiB Content-Length -> immediate 413 + Connection: close without reading body.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.putrequest("POST", "/api/config", skip_host=True)
+        for k, v in _auth_headers(web_env).items():
+            conn.putheader(k, v)
+        conn.putheader("Content-Length", str(MAX_JSON_BODY_BYTES + 1024))
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        conn.close()
+
+    assert resp.status == 413
+    assert resp_headers.get("connection", "").lower() == "close"
+    assert str(MAX_JSON_BODY_BYTES) in json.loads(resp_body)["error"]
 
 
 def test_config_masks_telegram_token_preserves_on_blank_and_clears_explicitly(
@@ -853,11 +864,10 @@ def test_error_responses_close_connection_to_prevent_keepalive_desync(
     assert st == 415
     assert hdrs.get("connection", "").lower() == "close"
 
-    # 413 with oversized request body -> Connection: close
-    oversized = b'{"tg_chat_id":"' + (b"x" * (65 * 1024)) + b'"}'
-    st, hdrs, _ = _raw_request(
-        port, "POST", "/api/config", headers=_auth_headers(web_env), body=oversized
-    )
+    # 413 with oversized Content-Length -> immediate Connection: close without reading body
+    oversized_headers = _auth_headers(web_env)
+    oversized_headers["Content-Length"] = str(MAX_JSON_BODY_BYTES + 1024)
+    st, hdrs, _ = _raw_request(port, "POST", "/api/config", headers=oversized_headers)
     assert st == 413
     assert hdrs.get("connection", "").lower() == "close"
 

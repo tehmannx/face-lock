@@ -165,6 +165,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+        self.wfile.flush()
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -175,6 +176,7 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         self._write_security_headers()
         self.send_header("Content-Length", "0")
         self.end_headers()
+        self.wfile.flush()
 
     # ------------------------------------------------------------------
     # Security guards
