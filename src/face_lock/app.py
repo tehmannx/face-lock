@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import logging
 import signal
 import sys
@@ -25,6 +26,22 @@ from face_lock.web.server import create_web_server
 
 logger = logging.getLogger(__name__)
 
+_PORT_CONFLICT_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EADDRINUSE,
+        getattr(errno, "WSAEADDRINUSE", 10048),
+        getattr(errno, "WSAEACCES", 10013),
+        10048,
+        10013,
+    }
+)
+
+
+def _is_port_conflict_error(exc: OSError) -> bool:
+    """Return True when ``exc`` indicates an address/port-in-use bind failure."""
+    winerror = getattr(exc, "winerror", None)
+    return exc.errno in _PORT_CONFLICT_ERRNOS or winerror in _PORT_CONFLICT_ERRNOS
+
 
 def build_ui_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``face-lock-ui``."""
@@ -41,7 +58,7 @@ def build_ui_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=8765,
-        help="Preferred localhost port (default 8765; falls back to an ephemeral port if busy)",
+        help="Localhost port for the web dashboard (default 8765; use 0 for an ephemeral port)",
     )
     parser.add_argument(
         "--no-browser",
@@ -118,7 +135,16 @@ def run_ui_app(
     try:
         server = create_web_server(controller, port=port)
     except (OSError, ValueError) as exc:
-        print(f"ERROR: Failed to start local web server: {exc}", file=sys.stderr)
+        if isinstance(exc, OSError) and _is_port_conflict_error(exc):
+            suggested_port = 8766 if port in (0, 8765, 65535) else port + 1
+            print(
+                f"ERROR: Cannot start FaceLock because 127.0.0.1:{port} is already in use "
+                "by another FaceLock instance or application. "
+                f"Close it or pass --port <other_port> (e.g. --port {suggested_port}).",
+                file=sys.stderr,
+            )
+        else:
+            print(f"ERROR: Failed to start local web server: {exc}", file=sys.stderr)
         controller.shutdown()
         return 1
 

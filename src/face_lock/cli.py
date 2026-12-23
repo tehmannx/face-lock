@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--port",
         type=int,
         default=8765,
-        help="Preferred localhost port for --ui mode (default 8765; auto-falls back if busy)",
+        help="Localhost port for --ui mode (default 8765; use 0 for an ephemeral port)",
     )
     parser.add_argument(
         "--no-browser",

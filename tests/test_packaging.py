@@ -514,10 +514,10 @@ def test_smoke_test_expected_version_exact_matching(
     assert smoke_mod._versions_match("1.0.0", "1.0") is False
 
 
-def test_canonical_version_is_1_0_1() -> None:
+def test_canonical_version_is_1_0_2() -> None:
     from face_lock import __version__
 
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.0.2"
     assert runtime_mod.get_version() == __version__
 
 

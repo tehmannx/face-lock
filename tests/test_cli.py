@@ -254,3 +254,105 @@ def test_cli_internal_camera_probe_and_conflict_validation(
 
     assert cli.main(["--ui", "--monitor"]) == 2
     assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_ui_app_port_conflict_exits_cleanly_without_browser_or_tray(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Occupied loopback port exits non-zero with actionable stderr and zero browser/tray leaks."""
+    import socket
+
+    from face_lock import app as app_mod
+
+    browser_urls: list[str] = []
+    tray_events: list[str] = []
+
+    class _SpyTray:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            tray_events.append("init")
+
+        def run(self) -> None:
+            tray_events.append("run")
+
+    monkeypatch.setattr(app_mod, "load_dotenv", lambda: None)
+    monkeypatch.setattr(app_mod.webbrowser, "open", lambda url: browser_urls.append(url) or True)
+    monkeypatch.setattr(app_mod, "FaceLockTray", _SpyTray)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupier:
+        occupier.bind(("127.0.0.1", 0))
+        occupier.listen(1)
+        occupied_port = occupier.getsockname()[1]
+
+        rc = cli.main(
+            [
+                "--ui",
+                "--port",
+                str(occupied_port),
+                "--config",
+                str(tmp_path / "config.json"),
+                "--encodings",
+                str(tmp_path / "encodings.npz"),
+                "--snapshots-dir",
+                str(tmp_path / "snapshots"),
+            ]
+        )
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert browser_urls == []
+    assert tray_events == []
+    assert captured.out == ""
+    assert f"127.0.0.1:{occupied_port}" in captured.err
+    assert "already in use" in captured.err
+    assert "--port" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_ui_app_handles_windows_bind_conflict_errnos_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Windows WSAEADDRINUSE (10048) and WSAEACCES (10013) produce clean conflict errors."""
+    import errno
+
+    from face_lock import app as app_mod
+
+    browser_urls: list[str] = []
+    tray_events: list[str] = []
+
+    class _SpyTray:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            tray_events.append("init")
+
+    monkeypatch.setattr(app_mod, "load_dotenv", lambda: None)
+    monkeypatch.setattr(app_mod.webbrowser, "open", lambda url: browser_urls.append(url) or True)
+    monkeypatch.setattr(app_mod, "FaceLockTray", _SpyTray)
+
+    win_10048 = OSError(10048, "Only one usage of each socket address is normally permitted")
+    win_10013 = OSError(errno.EACCES, "An attempt was made to access a socket in a forbidden way")
+    win_10013.winerror = 10013  # type: ignore[attr-defined]
+
+    for exc in (win_10048, win_10013):
+        def _raise_bind_error(*_args: object, _exc: OSError = exc, **_kwargs: object) -> object:
+            raise _exc
+
+        monkeypatch.setattr(app_mod, "create_web_server", _raise_bind_error)
+        rc = app_mod.run_ui_app(
+            port=8765,
+            open_browser=True,
+            enable_tray=True,
+            config_path=tmp_path / "config.json",
+            encodings_path=tmp_path / "encodings.npz",
+            snapshots_dir=tmp_path / "snapshots",
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert browser_urls == []
+        assert tray_events == []
+        assert "127.0.0.1:8765" in captured.err
+        assert "already in use" in captured.err
+        assert "--port 8766" in captured.err
+        assert "Traceback" not in captured.err
