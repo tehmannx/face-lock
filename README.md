@@ -143,7 +143,7 @@ All flags apply to `face-lock`, `python3 faceguard.py`, and the standalone `Face
 | `--version` | — | Print the FaceLock version and exit |
 | `--ui` | off *(default on standalone binary)* | Launch the local `127.0.0.1` web dashboard and system tray |
 | `--monitor` | default on `face-lock` | Run CLI monitoring mode explicitly (overrides UI default on standalone binary) |
-| `--port INT` | `8765` | Preferred localhost port for `--ui` / `face-lock-ui` (auto-falls back if busy) |
+| `--port INT` | `8765` | Localhost port for `--ui` / `face-lock-ui` (use 0 for an ephemeral port) |
 | `--no-browser` | off | Do not automatically open the dashboard in a browser |
 | `--no-tray` | off | Run `--ui` / `face-lock-ui` without the system tray icon (headless mode) |
 | `--mode MODE` | `intruder_guard` | Protection mode: `intruder_guard`, `shoulder_surf`, or `walk_away` |

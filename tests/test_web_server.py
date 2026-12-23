@@ -3045,3 +3045,35 @@ def test_create_web_server_raises_oserror_on_occupied_loopback_port(
     finally:
         first.server_close()
         controller.shutdown()
+
+
+def test_exclusive_bind_blocks_so_reuseaddr_hijack_on_windows(
+    tmp_path: Path,
+) -> None:
+    """A competing SO_REUSEADDR socket cannot hijack a live FaceLockHTTPServer port."""
+    import errno
+    import socket
+    import sys
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        locker=_FakeLocker(),
+    )
+    first = FaceLockHTTPServer(("127.0.0.1", 0), controller)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as hijacker:
+            hijacker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError) as exc_info:
+                hijacker.bind(("127.0.0.1", first.bound_port))
+
+        err = exc_info.value
+        if sys.platform == "win32":
+            winerr = getattr(err, "winerror", None)
+            assert err.errno in (errno.EADDRINUSE, 10048, 10013) or winerr in (10048, 10013)
+        else:
+            assert err.errno == errno.EADDRINUSE
+    finally:
+        first.server_close()
+        controller.shutdown()
