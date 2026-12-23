@@ -21,13 +21,16 @@ Step away from your laptop for a coffee or work in a shared space, and it takes 
 
 ## Download
 
-Grab the standalone build for your OS from the [Latest Release](https://github.com/tehmannx/face-lock/releases/latest) — no Python installation required:
+Grab the standalone build directly from the [Latest Release](https://github.com/tehmannx/face-lock/releases/latest) — no Python installation required:
 
-| Platform | Download Archive | Launch |
-|---|---|---|
-| **Windows (`x86_64`)** | [`face-lock-1.0.0-windows-x86_64.zip`](https://github.com/tehmannx/face-lock/releases/latest) | Extract and double-click `FaceLock.exe` |
-| **Linux (`x86_64`)** | [`face-lock-1.0.0-linux-x86_64.tar.gz`](https://github.com/tehmannx/face-lock/releases/latest) | Extract and run `./FaceLock` |
-| **macOS (`arm64`)** | [`face-lock-1.0.0-macos-arm64.tar.gz`](https://github.com/tehmannx/face-lock/releases/latest) | Extract and run `./FaceLock` |
+| Platform | Download Archive | Launch | Status |
+|---|---|---|---|
+| **Windows (`x86_64`)** | [`face-lock-windows-x86_64.zip`](https://github.com/tehmannx/face-lock/releases/latest/download/face-lock-windows-x86_64.zip) | Extract and double-click `FaceLock.exe` | Natively tested |
+| **Linux (`x86_64`)** | [`face-lock-linux-x86_64.tar.gz`](https://github.com/tehmannx/face-lock/releases/latest/download/face-lock-linux-x86_64.tar.gz) | Extract and run `./FaceLock` | CI-verified |
+| **macOS (`arm64`)** | [`face-lock-macos-arm64.tar.gz`](https://github.com/tehmannx/face-lock/releases/latest/download/face-lock-macos-arm64.tar.gz) | Extract and run `./FaceLock` | CI-verified |
+
+> **First launch (unsigned binaries):** On **Windows SmartScreen**, click **More info → Run anyway**; on **macOS Gatekeeper**, run `xattr -dr com.apple.quarantine .` inside the extracted directory (or right-click `FaceLock` → **Open**).
+> Grant webcam access when prompted, and verify downloads against [`SHA256SUMS.txt`](https://github.com/tehmannx/face-lock/releases/latest/download/SHA256SUMS.txt) (or build from source under [Developers & CLI](#developers--cli)).
 
 <details>
 <summary>Verify SHA-256 checksums</summary>
@@ -36,30 +39,17 @@ Download [`SHA256SUMS.txt`](https://github.com/tehmannx/face-lock/releases/lates
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\face-lock-1.0.0-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\face-lock-windows-x86_64.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
 ```bash
 # Linux
-grep "face-lock-1.0.0-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+grep "face-lock-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
 
 # macOS
-grep "face-lock-1.0.0-macos-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+grep "face-lock-macos-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
 ```
-
-</details>
-
-<details>
-<summary>First-launch note for unsigned binaries</summary>
-
-Standalone releases are currently unsigned, so your OS may show a one-time security prompt on first launch:
-
-- **Windows SmartScreen:** Click **More info → Run anyway**.
-- **macOS Gatekeeper:** Right-click `FaceLock` → **Open**, or run `xattr -dr com.apple.quarantine ./FaceLock` in the extracted folder.
-- **Camera permission:** Grant webcam access when prompted (Windows *Settings → Privacy & security → Camera*; macOS *System Settings → Privacy & Security → Camera*).
-
-You can always verify `SHA256SUMS.txt` above or build directly from source under [Developers & CLI](#developers--cli).
 
 </details>
 
@@ -194,7 +184,7 @@ python packaging/build.py
 python packaging/smoke_test.py --bundle-dir dist/FaceLock
 ```
 
-`packaging/build.py` creates a reproducible PyInstaller `--onedir` bundle in `dist/FaceLock` and archives it as `dist/face-lock-<version>-<os>-<arch>.{zip,tar.gz}`. Run `python packaging/build.py --dry-run` to validate inputs without compiling.
+`packaging/build.py` creates a reproducible PyInstaller `--onedir` bundle in `dist/FaceLock` and archives it as `dist/face-lock-<os>-<arch>.{zip,tar.gz}`. Run `python packaging/build.py --dry-run` to validate inputs without compiling.
 
 </details>
 
