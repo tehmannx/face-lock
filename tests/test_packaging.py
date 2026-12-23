@@ -206,14 +206,14 @@ def test_entrypoint_defaults_to_ui_and_forwards_cli_flags(
 def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
     build_mod = _load_script_module("packaging/build.py", "facelock_build_test")
 
-    assert build_mod.archive_filename("1.0.0", platform_name="win32", machine="AMD64") == (
-        "face-lock-1.0.0-windows-x86_64.zip"
+    assert build_mod.archive_filename(platform_name="win32", machine="AMD64") == (
+        "face-lock-windows-x86_64.zip"
     )
-    assert build_mod.archive_filename("1.0.0", platform_name="linux", machine="x86_64") == (
-        "face-lock-1.0.0-linux-x86_64.tar.gz"
+    assert build_mod.archive_filename(platform_name="linux", machine="x86_64") == (
+        "face-lock-linux-x86_64.tar.gz"
     )
-    assert build_mod.archive_filename("1.0.0", platform_name="darwin", machine="arm64") == (
-        "face-lock-1.0.0-macos-arm64.tar.gz"
+    assert build_mod.archive_filename(platform_name="darwin", machine="arm64") == (
+        "face-lock-macos-arm64.tar.gz"
     )
     assert build_mod.normalize_version("v1.0.0-rc1") == "1.0.0-rc1"
     with pytest.raises(ValueError, match="Invalid version"):
@@ -295,27 +295,27 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
 
     zip_path, zip_sha = build_mod.create_archive(
         fake_bundle,
-        tmp_path / "out" / "face-lock-1.0.0-windows-x86_64.zip",
-        root_folder_name="face-lock-1.0.0-windows-x86_64",
+        tmp_path / "out" / "face-lock-windows-x86_64.zip",
+        root_folder_name="face-lock-windows-x86_64",
         platform_name="win32",
     )
     assert len(zip_sha) == 64
     with zipfile.ZipFile(zip_path) as zf:
         names = set(zf.namelist())
-        assert "face-lock-1.0.0-windows-x86_64/FaceLock" in names
-        assert "face-lock-1.0.0-windows-x86_64/_internal/data.txt" in names
+        assert "face-lock-windows-x86_64/FaceLock" in names
+        assert "face-lock-windows-x86_64/_internal/data.txt" in names
 
     tar_path, tar_sha = build_mod.create_archive(
         fake_bundle,
-        tmp_path / "out" / "face-lock-1.0.0-linux-x86_64.tar.gz",
-        root_folder_name="face-lock-1.0.0-linux-x86_64",
+        tmp_path / "out" / "face-lock-linux-x86_64.tar.gz",
+        root_folder_name="face-lock-linux-x86_64",
         platform_name="linux",
     )
     assert len(tar_sha) == 64
     with tarfile.open(tar_path, "r:gz") as tf:
         names = set(tf.getnames())
-        assert "face-lock-1.0.0-linux-x86_64/FaceLock" in names
-        assert "face-lock-1.0.0-linux-x86_64/_internal/data.txt" in names
+        assert "face-lock-linux-x86_64/FaceLock" in names
+        assert "face-lock-linux-x86_64/_internal/data.txt" in names
 
 
 def test_tar_gz_archive_is_byte_for_byte_reproducible(
@@ -337,13 +337,13 @@ def test_tar_gz_archive_is_byte_for_byte_reproducible(
     tar_a, sha_a = build_mod.create_archive(
         fake_bundle,
         tmp_path / "out_a" / "first-build.tar.gz",
-        root_folder_name="face-lock-1.0.0-linux-x86_64",
+        root_folder_name="face-lock-linux-x86_64",
         platform_name="linux",
     )
     tar_b, sha_b = build_mod.create_archive(
         fake_bundle,
         tmp_path / "out_b" / "second-build.tar.gz",
-        root_folder_name="face-lock-1.0.0-linux-x86_64",
+        root_folder_name="face-lock-linux-x86_64",
         platform_name="linux",
     )
 
@@ -514,10 +514,10 @@ def test_smoke_test_expected_version_exact_matching(
     assert smoke_mod._versions_match("1.0.0", "1.0") is False
 
 
-def test_canonical_version_is_1_0_0() -> None:
+def test_canonical_version_is_1_0_1() -> None:
     from face_lock import __version__
 
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.0.1"
     assert runtime_mod.get_version() == __version__
 
 

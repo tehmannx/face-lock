@@ -37,6 +37,7 @@ from face_lock.web.controller import ControllerError, FaceLockController
 logger = logging.getLogger(__name__)
 
 MAX_JSON_BODY_BYTES = 64 * 1024  # 64 KiB
+_MAX_CONTENT_LENGTH_DIGITS = 16
 _CLOSE_DRAIN_MAX_BYTES = 64 * 1024  # 64 KiB max unread bytes drained before closing
 _CLOSE_DRAIN_CHUNK_BYTES = 4096
 _CLOSE_DRAIN_POLL_TIMEOUT = 0.05  # 50 ms per recv()
@@ -327,14 +328,28 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
         raw_cl = cl_headers[0]
         stripped = raw_cl.strip()
-        if "," in raw_cl or not stripped or not (stripped.isascii() and stripped.isdigit()):
+        if (
+            "," in raw_cl
+            or not stripped
+            or len(stripped) > _MAX_CONTENT_LENGTH_DIGITS
+            or not (stripped.isascii() and stripped.isdigit())
+        ):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "Invalid Content-Length header."},
             )
             return False, 0
 
-        return True, int(stripped)
+        try:
+            content_length = int(stripped)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid Content-Length header."},
+            )
+            return False, 0
+
+        return True, content_length
 
     def _reject_unexpected_body(self) -> bool:
         """Reject unexpected request bodies on GET/DELETE to prevent keep-alive desync."""

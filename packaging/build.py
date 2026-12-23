@@ -9,8 +9,8 @@ Bundles the double-click desktop UI + CLI entrypoint along with:
   ``pystray``, and ``cv2_enumerate_cameras`` on Windows)
 
 Packages the resulting ``--onedir`` bundle into a clean platform archive:
-- Windows: ``face-lock-<version>-windows-<arch>.zip``
-- Unix (Linux/macOS): ``face-lock-<version>-<os>-<arch>.tar.gz``
+- Windows: ``face-lock-windows-<arch>.zip``
+- Unix (Linux/macOS): ``face-lock-<os>-<arch>.tar.gz``
 """
 
 from __future__ import annotations
@@ -105,16 +105,15 @@ def normalize_version(raw: str | None = None) -> str:
 
 
 def archive_filename(
-    version: str,
     *,
     platform_name: str | None = None,
     machine: str | None = None,
 ) -> str:
-    """Build the canonical platform archive filename."""
+    """Build the canonical permanent versionless platform archive filename."""
     os_tag = normalize_os_tag(platform_name)
     arch_tag = normalize_arch_tag(machine)
     ext = ".zip" if os_tag == "windows" else ".tar.gz"
-    return f"face-lock-{version}-{os_tag}-{arch_tag}{ext}"
+    return f"face-lock-{os_tag}-{arch_tag}{ext}"
 
 
 def locate_face_recognition_models_dir() -> Path:
@@ -361,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         default=None,
-        help="Release version label for the output archive (defaults to package version).",
+        help="Release version label for build metadata and logging (defaults to package version).",
     )
     parser.add_argument(
         "--output-dir",
@@ -413,7 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    archive_name = archive_filename(version)
+    archive_name = archive_filename()
     archive_path = output_dir / archive_name
     root_folder = (
         archive_name[:-7]

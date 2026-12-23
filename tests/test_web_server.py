@@ -2888,3 +2888,68 @@ def test_served_app_js_handles_camera_error_stop_and_preview_pause(
     assert 'st.armed || st.state === "camera_error"' in js
     assert 'currentStatus.armed || currentStatus.state === "camera_error"' in js
     assert 'currentStatus.camera_state === "error"' in js
+
+
+def test_rejects_oversized_digit_content_length_with_400_and_close(
+    web_env: dict[str, Any],
+) -> None:
+    """Reject >16-digit Content-Length (e.g. 5000 digits) with 400 + Connection: close."""
+    port = web_env["port"]
+    host = f"127.0.0.1:{port}"
+    origin = f"http://{host}"
+    cookie = f"facelock_session={web_env['session']}"
+    csrf = web_env["csrf"]
+    huge_cl = "9" * 5000
+
+    # 1. POST /api/config with 5000-digit Content-Length -> 400 + Connection: close (not 500).
+    post_req = (
+        f"POST /api/config HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Origin: {origin}\r\n"
+        f"Cookie: {cookie}\r\n"
+        f"X-FaceLock-Token: {csrf}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {huge_cl}\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, body = _raw_wire_http(port, post_req)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert json.loads(body)["error"] == "Invalid Content-Length header."
+
+    # 2. GET /api/status with 5000-digit Content-Length -> 400 + Connection: close (no crash).
+    get_req = (
+        f"GET /api/status HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Content-Length: {huge_cl}\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, body = _raw_wire_http(port, get_req)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert json.loads(body)["error"] == "Invalid Content-Length header."
+
+    # 3. Boundary: 17-digit Content-Length -> 400 + Connection: close; 16-digit -> 413.
+    post_17 = (
+        f"POST /api/config HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Origin: {origin}\r\n"
+        f"Cookie: {cookie}\r\n"
+        f"X-FaceLock-Token: {csrf}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {'1' * 17}\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, _ = _raw_wire_http(port, post_17)
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+
+    post_16 = (
+        f"POST /api/config HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Origin: {origin}\r\n"
+        f"Cookie: {cookie}\r\n"
+        f"X-FaceLock-Token: {csrf}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {'1' * 16}\r\n\r\n"
+    ).encode("ascii")
+    st, hdrs, _ = _raw_wire_http(port, post_16)
+    assert st == 413
+    assert hdrs.get("connection", "").lower() == "close"
