@@ -2953,3 +2953,127 @@ def test_rejects_oversized_digit_content_length_with_400_and_close(
     st, hdrs, _ = _raw_wire_http(port, post_16)
     assert st == 413
     assert hdrs.get("connection", "").lower() == "close"
+
+
+def test_win32_disables_reuse_address_and_sets_exclusive_addr_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows server bind disables SO_REUSEADDR and sets SO_EXCLUSIVEADDRUSE before bind()."""
+    import socket
+    import sys
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        locker=_FakeLocker(),
+    )
+
+    events: list[tuple[Any, ...]] = []
+
+    class _SpySocket:
+        def setsockopt(self, level: int, optname: int, value: int) -> None:
+            events.append(("setsockopt", level, optname, value))
+
+        def bind(self, addr: tuple[str, int]) -> None:
+            events.append(("bind", addr))
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("127.0.0.1", 54321)
+
+        def listen(self, backlog: int) -> None:
+            events.append(("listen", backlog))
+
+        def close(self) -> None:
+            events.append(("close",))
+
+    def fake_socket(*_args: Any, **_kwargs: Any) -> _SpySocket:
+        return _SpySocket()
+
+    sentinel_exclusive = -98765
+    try:
+        # 1. Windows path: allow_reuse_address becomes False, SO_EXCLUSIVEADDRUSE set before bind().
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(socket, "SO_EXCLUSIVEADDRUSE", sentinel_exclusive, raising=False)
+        monkeypatch.setattr(socket, "socket", fake_socket)
+
+        win_server = FaceLockHTTPServer(("127.0.0.1", 8765), controller)
+        try:
+            assert win_server.allow_reuse_address is False
+            assert win_server.bound_port == 54321
+        finally:
+            win_server.server_close()
+
+        sockopt_calls = [e for e in events if e[0] == "setsockopt"]
+        bind_idx = next(i for i, e in enumerate(events) if e[0] == "bind")
+        excl_idx = events.index(("setsockopt", socket.SOL_SOCKET, sentinel_exclusive, 1))
+        assert excl_idx < bind_idx
+        assert all(call[2] != socket.SO_REUSEADDR for call in sockopt_calls)
+
+        # 2. POSIX path: allow_reuse_address stays True for fast TIME_WAIT restarts.
+        events.clear()
+        monkeypatch.setattr(sys, "platform", "linux")
+        posix_server = FaceLockHTTPServer(("127.0.0.1", 8765), controller)
+        try:
+            assert posix_server.allow_reuse_address is True
+        finally:
+            posix_server.server_close()
+
+        sockopt_calls = [e for e in events if e[0] == "setsockopt"]
+        assert ("setsockopt", socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) in sockopt_calls
+        assert all(call[2] != sentinel_exclusive for call in sockopt_calls)
+    finally:
+        controller.shutdown()
+
+
+def test_create_web_server_raises_oserror_on_occupied_loopback_port(
+    tmp_path: Path,
+) -> None:
+    """Binding an already-occupied loopback port raises OSError instead of silent fallback."""
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        locker=_FakeLocker(),
+    )
+    first = create_web_server(controller, port=0)
+    try:
+        occupied_port = first.bound_port
+        with pytest.raises(OSError):
+            create_web_server(controller, port=occupied_port)
+    finally:
+        first.server_close()
+        controller.shutdown()
+
+
+def test_exclusive_bind_blocks_so_reuseaddr_hijack_on_windows(
+    tmp_path: Path,
+) -> None:
+    """A competing SO_REUSEADDR socket cannot hijack a live FaceLockHTTPServer port."""
+    import errno
+    import socket
+    import sys
+
+    controller = FaceLockController(
+        config_path=tmp_path / "config.json",
+        encodings_path=tmp_path / "encodings.npz",
+        snapshots_dir=tmp_path / "snapshots",
+        locker=_FakeLocker(),
+    )
+    first = FaceLockHTTPServer(("127.0.0.1", 0), controller)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as hijacker:
+            hijacker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError) as exc_info:
+                hijacker.bind(("127.0.0.1", first.bound_port))
+
+        err = exc_info.value
+        if sys.platform == "win32":
+            winerr = getattr(err, "winerror", None)
+            assert err.errno in (errno.EADDRINUSE, 10048, 10013) or winerr in (10048, 10013)
+        else:
+            assert err.errno == errno.EADDRINUSE
+    finally:
+        first.server_close()
+        controller.shutdown()

@@ -21,6 +21,7 @@ import logging
 import secrets
 import socket
 import socketserver
+import sys
 import time
 import urllib.parse
 from http import HTTPStatus
@@ -71,10 +72,16 @@ class FaceLockHTTPServer(ThreadingHTTPServer):
     """Threaded localhost-only HTTP server carrying CSRF state and controller reference."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
 
     def server_bind(self) -> None:
-        """Bind to ``127.0.0.1`` without ``HTTPServer``'s slow reverse-DNS ``getfqdn()`` call."""
+        """Bind exclusively on Windows and skip ``HTTPServer``'s slow ``getfqdn()`` call."""
+        is_windows = sys.platform == "win32"
+        # Re-evaluate at bind time so cross-platform tests monkeypatching sys.platform
+        # exercise the Windows exclusive-bind socket options without module reload.
+        self.allow_reuse_address = not is_windows
+        if is_windows and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = str(host)
@@ -116,16 +123,10 @@ def create_web_server(
     port: int = 8765,
     csrf_token: str | None = None,
 ) -> FaceLockHTTPServer:
-    """Bind strictly to ``127.0.0.1:port`` with automatic ephemeral fallback if busy."""
+    """Bind strictly to ``127.0.0.1:port`` (use ``port=0`` for an ephemeral port)."""
     if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
         raise ValueError(f"port must be an integer in 0..65535, got {port!r}")
-    try:
-        return FaceLockHTTPServer(("127.0.0.1", port), controller, csrf_token=csrf_token)
-    except OSError:
-        if port == 0:
-            raise
-        logger.info("Port %d is busy; falling back to an ephemeral 127.0.0.1 port.", port)
-        return FaceLockHTTPServer(("127.0.0.1", 0), controller, csrf_token=csrf_token)
+    return FaceLockHTTPServer(("127.0.0.1", port), controller, csrf_token=csrf_token)
 
 
 class FaceLockRequestHandler(BaseHTTPRequestHandler):
