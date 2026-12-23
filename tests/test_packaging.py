@@ -234,6 +234,14 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
     assert "--onedir" in win_cmd
     assert "cv2_enumerate_cameras" in win_cmd
     assert "pystray._win32" in win_cmd
+    assert any(
+        win_cmd[i] == "--collect-submodules" and win_cmd[i + 1] == "cv2_enumerate_cameras"
+        for i in range(len(win_cmd) - 1)
+    )
+    assert any(
+        win_cmd[i] == "--collect-binaries" and win_cmd[i + 1] == "cv2_enumerate_cameras"
+        for i in range(len(win_cmd) - 1)
+    )
     assert not any(
         win_cmd[i] == "--collect-submodules" and win_cmd[i + 1] == "Xlib"
         for i in range(len(win_cmd) - 1)
@@ -250,6 +258,11 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
         platform_name="linux",
     )
     assert "cv2_enumerate_cameras" not in unix_cmd
+    assert not any(
+        unix_cmd[i] in ("--collect-submodules", "--collect-binaries")
+        and unix_cmd[i + 1] == "cv2_enumerate_cameras"
+        for i in range(len(unix_cmd) - 1)
+    )
     assert "pystray._xorg" in unix_cmd
     assert any(
         unix_cmd[i] == "--collect-submodules" and unix_cmd[i + 1] == "Xlib"
@@ -265,6 +278,7 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
         platform_name="darwin",
     )
     assert "pystray._darwin" in macos_cmd
+    assert "cv2_enumerate_cameras" not in macos_cmd
     assert not any(
         macos_cmd[i] == "--collect-submodules" and macos_cmd[i + 1] == "Xlib"
         for i in range(len(macos_cmd) - 1)
@@ -384,6 +398,69 @@ def test_internal_self_test_imports_linux_xlib_submodules(
     assert "ModuleNotFoundError" in capsys.readouterr().err
 
 
+def test_internal_self_test_imports_windows_camera_enumerator(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """On Windows, run_internal_self_test() must import cv2_enumerate_cameras.enumerate_cameras."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        recognizer_mod,
+        "load_face_recognition_module",
+        lambda: SimpleNamespace(__version__="1.3.0-test"),
+    )
+    monkeypatch.setattr(
+        recognizer_mod.FaceRecognizer,
+        "detect_locations_rgb",
+        lambda self, rgb: [],
+    )
+
+    fake_enum_mod = SimpleNamespace(enumerate_cameras=lambda *args, **kwargs: [])
+    monkeypatch.setitem(sys.modules, "cv2_enumerate_cameras", fake_enum_mod)
+    assert runtime_mod.run_internal_self_test() == 0
+    assert "SELF-TEST OK" in capsys.readouterr().out
+
+    # Missing cv2_enumerate_cameras fails the Windows self-test loudly.
+    monkeypatch.setitem(sys.modules, "cv2_enumerate_cameras", None)
+    assert runtime_mod.run_internal_self_test() == 1
+    assert "ModuleNotFoundError" in capsys.readouterr().err
+
+
+def test_internal_camera_probe_uses_open_camera_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_internal_camera_probe() uses open_camera(..., allow_fallback=False) and releases cap."""
+    import face_lock.camera as camera_mod
+
+    calls: list[tuple[int, bool]] = []
+    released: list[bool] = []
+
+    class FakeCap:
+        def __init__(self, opened: bool, readable: bool) -> None:
+            self._opened = opened
+            self._readable = readable
+
+        def isOpened(self) -> bool:
+            return self._opened
+
+        def read(self):
+            return self._readable, (b"frame" if self._readable else None)
+
+        def release(self) -> None:
+            released.append(True)
+
+    def fake_open(index: int, *, allow_fallback: bool = True, **_kwargs):
+        calls.append((index, allow_fallback))
+        return FakeCap(opened=True, readable=(index == 0))
+
+    monkeypatch.setattr(camera_mod, "open_camera", fake_open)
+
+    assert runtime_mod.run_internal_camera_probe(0) == 0
+    assert runtime_mod.run_internal_camera_probe(1) == 1
+    assert runtime_mod.run_internal_camera_probe(-1) == 2
+    assert calls == [(0, False), (1, False)]
+    assert len(released) == 2
+
+
 def test_pyproject_uses_dynamic_single_source_version() -> None:
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'dynamic = ["version"]' in pyproject_text
@@ -431,6 +508,17 @@ def test_smoke_test_expected_version_exact_matching(
         smoke_mod.verify_binary_cli(fake_bin, expected_version="1.0.1")
     with pytest.raises(AssertionError, match="--version mismatch"):
         smoke_mod.verify_binary_cli(fake_bin, expected_version="1.0")
+
+    # PEP 440 prerelease normalization matches tag `v1.0.0-rc1` with metadata `1.0.0rc1`.
+    assert smoke_mod._versions_match("1.0.0rc1", "1.0.0-rc1") is True
+    assert smoke_mod._versions_match("1.0.0", "1.0") is False
+
+
+def test_canonical_version_is_1_0_0() -> None:
+    from face_lock import __version__
+
+    assert __version__ == "1.0.0"
+    assert runtime_mod.get_version() == __version__
 
 
 def test_smoke_test_asset_verification(tmp_path: Path) -> None:

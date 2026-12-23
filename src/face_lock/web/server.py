@@ -13,12 +13,15 @@ Security invariants:
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import importlib.resources
 import json
 import logging
 import secrets
+import socket
 import socketserver
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -34,6 +37,10 @@ from face_lock.web.controller import ControllerError, FaceLockController
 logger = logging.getLogger(__name__)
 
 MAX_JSON_BODY_BYTES = 64 * 1024  # 64 KiB
+_CLOSE_DRAIN_MAX_BYTES = 64 * 1024  # 64 KiB max unread bytes drained before closing
+_CLOSE_DRAIN_CHUNK_BYTES = 4096
+_CLOSE_DRAIN_POLL_TIMEOUT = 0.05  # 50 ms per recv()
+_CLOSE_DRAIN_DEADLINE_SECONDS = 0.10  # 100 ms total wall-clock drain budget
 CSRF_PLACEHOLDER = "__FACELOCK_CSRF_TOKEN__"
 
 CSP_HEADER = (
@@ -129,6 +136,53 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.debug("HTTP %s - %s", self.address_string(), format % args)
+
+    def _graceful_half_close_and_drain(self) -> None:
+        """Half-close write side and bounded-drain unread bytes so OS sends FIN, not RST.
+
+        When rejecting a request early (e.g. 400/403/413/415 with ``Connection: close``),
+        unread request-body bytes left in the kernel receive buffer can cause Winsock or
+        BSD sockets to emit a TCP RST on ``close()``, aborting the client before it reads
+        the error response. Calling ``shutdown(SHUT_WR)`` and draining within strict byte
+        and wall-clock bounds ensures a clean FIN without enabling slow-loris stalls.
+        """
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return
+
+        with contextlib.suppress(OSError):
+            conn.shutdown(socket.SHUT_WR)
+
+        try:
+            prev_timeout = conn.gettimeout()
+        except OSError:
+            return
+
+        deadline = time.monotonic() + _CLOSE_DRAIN_DEADLINE_SECONDS
+        drained = 0
+        try:
+            while drained < _CLOSE_DRAIN_MAX_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                conn.settimeout(min(_CLOSE_DRAIN_POLL_TIMEOUT, remaining))
+                chunk = conn.recv(min(_CLOSE_DRAIN_CHUNK_BYTES, _CLOSE_DRAIN_MAX_BYTES - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.settimeout(prev_timeout)
+
+    def finish(self) -> None:
+        if not self.wfile.closed:
+            with contextlib.suppress(OSError):
+                self.wfile.flush()
+        if self.close_connection:
+            self._graceful_half_close_and_drain()
+        super().finish()
 
     # ------------------------------------------------------------------
     # Response helpers
