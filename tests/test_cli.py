@@ -217,3 +217,40 @@ def test_cli_test_telegram_passes_resolved_language_to_notifier(
     assert "successfully" in capsys.readouterr().out
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["language"] == "de"
+
+
+def test_cli_version_flag_prints_canonical_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from face_lock import __version__
+    from face_lock.app import build_ui_parser
+
+    with pytest.raises(SystemExit) as exc_cli:
+        cli.main(["--version"])
+    assert exc_cli.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc_ui:
+        build_ui_parser().parse_args(["--version"])
+    assert exc_ui.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+
+def test_cli_internal_camera_probe_and_conflict_validation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probed: list[int] = []
+
+    def fake_probe(idx: int) -> int:
+        probed.append(idx)
+        return 0
+
+    monkeypatch.setattr(cli, "run_internal_camera_probe", fake_probe)
+    assert cli.main(["--internal-camera-probe", "2"]) == 0
+    assert probed == [2]
+
+    assert cli.main(["--internal-camera-probe", "-1"]) == 2
+    assert "must be >= 0" in capsys.readouterr().err
+
+    assert cli.main(["--ui", "--monitor"]) == 2
+    assert "cannot be combined" in capsys.readouterr().err

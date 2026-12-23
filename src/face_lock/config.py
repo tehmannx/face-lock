@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from face_lock.i18n import SUPPORTED_LANGUAGES
+from face_lock.runtime import is_frozen
 from face_lock.state_machine import GuardMode, StateMachineConfig
 
 logger = logging.getLogger(__name__)
@@ -76,8 +78,13 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 def _default_dotenv_candidates() -> list[Path]:
     """Return ordered default ``.env`` lookup locations (never searching arbitrary CWD)."""
     candidates: list[Path] = []
-    repo_env = Path(__file__).resolve().parents[2] / ".env"
-    candidates.append(repo_env)
+    if is_frozen():
+        app_env = Path(sys.executable).resolve().parent / ".env"
+        candidates.append(app_env)
+    else:
+        parents = Path(__file__).resolve().parents
+        if len(parents) > 2:
+            candidates.append(parents[2] / ".env")
     user_env = DEFAULT_DATA_DIR / ".env"
     if user_env not in candidates:
         candidates.append(user_env)

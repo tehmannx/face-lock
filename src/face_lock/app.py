@@ -18,6 +18,7 @@ from face_lock.config import (
     ConfigError,
     load_dotenv,
 )
+from face_lock.runtime import get_version
 from face_lock.tray import FaceLockTray
 from face_lock.web.controller import FaceLockController
 from face_lock.web.server import create_web_server
@@ -30,6 +31,11 @@ def build_ui_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="face-lock-ui",
         description="FaceLock — local 127.0.0.1 web dashboard and system tray app.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_version()}",
     )
     parser.add_argument(
         "--port",

@@ -18,7 +18,7 @@ from face_lock.config import AppConfig, ConfigError
 from face_lock.i18n import resolve_language
 from face_lock.lockers import LockResult, ScreenLocker, get_screen_locker
 from face_lock.lockers.macos import MacOSScreenLocker
-from face_lock.notifier import TelegramNotifier
+from face_lock.notifier import TelegramNotifier, redact_token
 from face_lock.recognizer import AnalysisResult, FaceRecognizer
 from face_lock.snapshots import SnapshotStore
 from face_lock.state_machine import (
@@ -720,24 +720,29 @@ class MonitorEngine:
             return
 
         def _worker() -> None:
+            raw_token = getattr(notifier, "_token", "")
+            token = raw_token if isinstance(raw_token, str) else ""
             try:
                 notif = notifier.send_intruder_alert(snap_path, reason=reason)
             except Exception as exc:
+                safe_error = redact_token(str(exc), token)
+                logger.warning("Telegram alert worker raised exception: %s", safe_error)
                 self._emit(
                     "alert_failed",
-                    f"Telegram alert failed: {exc}",
+                    f"Telegram alert failed: {safe_error}",
                     reason=reason,
-                    error=str(exc),
+                    error=safe_error,
                 )
             else:
                 if notif.sent:
                     self._emit("alert_sent", "Telegram alert sent.", reason=reason)
                 else:
+                    safe_error = redact_token(notif.error, token)
                     self._emit(
                         "alert_failed",
-                        f"Telegram alert failed: {notif.error}",
+                        f"Telegram alert failed: {safe_error}",
                         reason=reason,
-                        error=notif.error,
+                        error=safe_error,
                     )
             finally:
                 self._alert_slots.release()

@@ -56,6 +56,8 @@
   let snapshotsList = [];
   let lastRenderedSnapshotKeys = null;
   let snapshotsInFlight = false;
+  let snapshotsInFlightPromise = null;
+  let pendingSnapshotsRefresh = null;
   let snapshotsPollTimer = null;
   const selectedSnapshots = new Set();
   const deletingSnapshots = new Set();
@@ -1392,63 +1394,98 @@
     const showErrors = Boolean(opts && opts.showErrors);
     const background = Boolean(opts && opts.background);
     const forceRender = Boolean(opts && opts.forceRender);
-    if (snapshotsInFlight) {
-      return;
-    }
     if (background && document.hidden) {
       return;
     }
-    snapshotsInFlight = true;
-    try {
-      const data = await apiRequest("GET", "/api/snapshots");
-      const list = Array.isArray(data.snapshots) ? data.snapshots : [];
-      const nextKeys = list.map(function (item) {
-        return item.filename;
-      });
-      const unchanged = snapshotKeysEqual(lastRenderedSnapshotKeys, nextKeys);
-      snapshotsList = list;
-
-      // Prune selection entries that no longer exist on disk.
-      const validSet = new Set(nextKeys);
-      Array.from(selectedSnapshots).forEach(function (name) {
-        if (!validSet.has(name)) {
-          selectedSnapshots.delete(name);
-        }
-      });
-
-      // Keep lightbox synchronized across background refreshes.
-      if (lightboxOpen) {
-        if (!snapshotsList.length) {
-          closeLightbox();
-        } else {
-          const matchIdx = snapshotsList.findIndex(function (item) {
-            return item.filename === lightboxFilename;
-          });
-          if (matchIdx >= 0) {
-            lightboxIndex = matchIdx;
-          } else {
-            lightboxIndex = Math.min(Math.max(0, lightboxIndex), snapshotsList.length - 1);
-            lightboxFilename = snapshotsList[lightboxIndex].filename;
-          }
-          if (!unchanged || forceRender) {
-            renderLightbox();
-          }
-        }
-      }
-
-      if (unchanged && !forceRender) {
-        updateSnapshotsBadge();
-        syncSelectionBar();
+    if (snapshotsInFlight) {
+      if (!pendingSnapshotsRefresh) {
+        pendingSnapshotsRefresh = {
+          showErrors: showErrors,
+          background: background,
+          forceRender: forceRender,
+        };
       } else {
-        renderSnapshotsGrid();
+        pendingSnapshotsRefresh.showErrors =
+          pendingSnapshotsRefresh.showErrors || showErrors;
+        pendingSnapshotsRefresh.forceRender =
+          pendingSnapshotsRefresh.forceRender || forceRender;
+        pendingSnapshotsRefresh.background =
+          pendingSnapshotsRefresh.background && background;
       }
-    } catch (err) {
-      if (showErrors) {
-        showToast(t("snapshots.load_error", { error: err.message }), true);
+      if (snapshotsInFlightPromise) {
+        await snapshotsInFlightPromise;
       }
-    } finally {
-      snapshotsInFlight = false;
+      return;
     }
+    snapshotsInFlight = true;
+    const runPromise = (async function () {
+      let currentOpts = {
+        showErrors: showErrors,
+        background: background,
+        forceRender: forceRender,
+      };
+      try {
+        while (currentOpts) {
+          if (!(currentOpts.background && document.hidden)) {
+            try {
+              const data = await apiRequest("GET", "/api/snapshots");
+              const list = Array.isArray(data.snapshots) ? data.snapshots : [];
+              const nextKeys = list.map(function (item) {
+                return item.filename;
+              });
+              const unchanged = snapshotKeysEqual(lastRenderedSnapshotKeys, nextKeys);
+              snapshotsList = list;
+
+              // Prune selection entries that no longer exist on disk.
+              const validSet = new Set(nextKeys);
+              Array.from(selectedSnapshots).forEach(function (name) {
+                if (!validSet.has(name)) {
+                  selectedSnapshots.delete(name);
+                }
+              });
+
+              // Keep lightbox synchronized across background refreshes.
+              if (lightboxOpen) {
+                if (!snapshotsList.length) {
+                  closeLightbox();
+                } else {
+                  const matchIdx = snapshotsList.findIndex(function (item) {
+                    return item.filename === lightboxFilename;
+                  });
+                  if (matchIdx >= 0) {
+                    lightboxIndex = matchIdx;
+                  } else {
+                    lightboxIndex = Math.min(Math.max(0, lightboxIndex), snapshotsList.length - 1);
+                    lightboxFilename = snapshotsList[lightboxIndex].filename;
+                  }
+                  if (!unchanged || currentOpts.forceRender) {
+                    renderLightbox();
+                  }
+                }
+              }
+
+              if (unchanged && !currentOpts.forceRender) {
+                updateSnapshotsBadge();
+                syncSelectionBar();
+              } else {
+                renderSnapshotsGrid();
+              }
+            } catch (err) {
+              if (currentOpts.showErrors) {
+                showToast(t("snapshots.load_error", { error: err.message }), true);
+              }
+            }
+          }
+          currentOpts = pendingSnapshotsRefresh;
+          pendingSnapshotsRefresh = null;
+        }
+      } finally {
+        snapshotsInFlight = false;
+        snapshotsInFlightPromise = null;
+      }
+    })();
+    snapshotsInFlightPromise = runPromise;
+    await runPromise;
   }
 
   async function pollStatus() {

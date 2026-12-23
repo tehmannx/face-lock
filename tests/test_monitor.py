@@ -1228,3 +1228,62 @@ def test_live_update_interval_and_snapshot_store_while_armed(tmp_path: Path) -> 
             engine.update_snapshot_store("not_a_store")  # type: ignore[arg-type]
     finally:
         engine.stop()
+
+
+def test_dispatch_alert_worker_redacts_token_on_exception(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PR #5 P2: _dispatch_alert_async._worker() redacts bot tokens before emitting or logging."""
+    secret_token = "987654321:AAH_SuperSecretBotToken_XYZ98765"
+    emitted: list[MonitorEvent] = []
+    done = threading.Event()
+
+    def on_event(ev: MonitorEvent) -> None:
+        emitted.append(ev)
+        if ev.kind == "alert_failed":
+            done.set()
+
+    class _ExplodingNotifier:
+        is_configured = True
+        _token = secret_token
+
+        def send_intruder_alert(self, snap_path: Path, reason: str = "intruder"):
+            raise RuntimeError(
+                f"Transport error talking to https://api.telegram.org/bot{secret_token}/sendPhoto "
+                f"(raw={secret_token})"
+            )
+
+    class _NoopLocker:
+        @property
+        def name(self) -> str:
+            return "mock"
+
+        def lock(self) -> LockResult:
+            return LockResult(success=True, locker="mock", method="noop")
+
+    engine = MonitorEngine(
+        np.zeros((1, 128), dtype=np.float64),
+        AppConfig(),
+        locker=_NoopLocker(),
+        snapshot_store=SnapshotStore(tmp_path / "snaps"),
+        on_event=on_event,
+        annotate_preview=False,
+    )
+
+    with caplog.at_level("WARNING", logger="face_lock.monitor"):
+        engine._dispatch_alert_async(
+            _ExplodingNotifier(),  # type: ignore[arg-type]
+            tmp_path / "snap.jpg",
+            "intruder",
+        )
+        assert done.wait(timeout=3.0)
+
+    failed_events = [ev for ev in emitted if ev.kind == "alert_failed"]
+    assert len(failed_events) == 1
+    ev = failed_events[0]
+    assert secret_token not in ev.message
+    assert secret_token not in str(ev.details.get("error", ""))
+    assert "[REDACTED]" in ev.message
+    assert "[REDACTED]" in str(ev.details.get("error", ""))
+    assert secret_token not in caplog.text
+    assert "[REDACTED]" in caplog.text
