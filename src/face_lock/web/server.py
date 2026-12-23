@@ -232,6 +232,52 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.flush()
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Ensure stdlib-generated error/unsupported-method responses enforce all guards."""
+        headers = getattr(self, "headers", None)
+        if headers is not None and code == HTTPStatus.NOT_IMPLEMENTED:
+            host = (headers.get("Host") or "").strip().lower()
+            if host not in self.server.allowed_hosts:
+                code = HTTPStatus.FORBIDDEN
+                message = "Forbidden: invalid Host header."
+            else:
+                code = HTTPStatus.METHOD_NOT_ALLOWED
+                message = "Method not allowed."
+        elif headers is not None:
+            host = (headers.get("Host") or "").strip().lower()
+            if host and host not in self.server.allowed_hosts:
+                code = HTTPStatus.FORBIDDEN
+                message = "Forbidden: invalid Host header."
+
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+
+        try:
+            shortmsg = HTTPStatus(int(code)).phrase
+        except ValueError:
+            shortmsg = "Error"
+        err_text = message or shortmsg
+        payload = json.dumps({"error": err_text}, separators=(",", ":")).encode("utf-8")
+        is_head = getattr(self, "command", None) == "HEAD"
+
+        self.close_connection = True
+        self.send_response(int(code), shortmsg)
+        self._write_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        if int(code) == HTTPStatus.METHOD_NOT_ALLOWED:
+            self.send_header("Allow", "GET, POST, PUT, DELETE")
+        self.end_headers()
+        if not is_head and payload:
+            self.wfile.write(payload)
+        self.wfile.flush()
+
     # ------------------------------------------------------------------
     # Security guards
     # ------------------------------------------------------------------
@@ -267,32 +313,40 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
         return True
 
+    def _parse_content_length(self) -> tuple[bool, int]:
+        """Validate ``Content-Length`` strictly per RFC 9112 §6.3 (single ASCII-digits header)."""
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if not cl_headers:
+            return True, 0
+        if len(cl_headers) > 1:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid Content-Length header."},
+            )
+            return False, 0
+
+        raw_cl = cl_headers[0]
+        stripped = raw_cl.strip()
+        if "," in raw_cl or not stripped or not (stripped.isascii() and stripped.isdigit()):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid Content-Length header."},
+            )
+            return False, 0
+
+        return True, int(stripped)
+
     def _reject_unexpected_body(self) -> bool:
         """Reject unexpected request bodies on GET/DELETE to prevent keep-alive desync."""
-        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
-        if transfer_encoding:
+        if self.headers.get_all("Transfer-Encoding"):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": f"Request body is not allowed on {self.command}."},
             )
             return False
 
-        raw_cl = self.headers.get("Content-Length")
-        if raw_cl is None:
-            return True
-        try:
-            content_length = int(raw_cl)
-        except ValueError:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "Invalid Content-Length header."},
-            )
-            return False
-        if content_length < 0:
-            self._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"error": "Invalid Content-Length header."},
-            )
+        ok, content_length = self._parse_content_length()
+        if not ok:
             return False
         if content_length > 0:
             self._send_json(
@@ -364,32 +418,16 @@ class FaceLockRequestHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self, *, required: bool = True) -> dict[str, Any] | None:
         """Enforce application/json Content-Type and 64 KiB body cap."""
-        raw_cl = self.headers.get("Content-Length")
-        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip()
-        if transfer_encoding:
+        if self.headers.get_all("Transfer-Encoding"):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "Chunked transfer encoding is not supported."},
             )
             return None
 
-        if raw_cl is None:
-            content_length = 0
-        else:
-            try:
-                content_length = int(raw_cl)
-            except ValueError:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "Invalid Content-Length header."},
-                )
-                return None
-            if content_length < 0:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "Invalid Content-Length header."},
-                )
-                return None
+        ok, content_length = self._parse_content_length()
+        if not ok:
+            return None
 
         if content_length > MAX_JSON_BODY_BYTES:
             self._send_json(

@@ -927,7 +927,8 @@
     statusPill.textContent = pillInfo.text;
     statusPill.className = pillInfo.cls;
 
-    if (st.armed) {
+    const isActive = Boolean(st.armed || st.state === "camera_error");
+    if (isActive) {
       armToggleBtn.textContent = t("action.stop_protection");
       armToggleBtn.className = "btn btn-danger";
       armToggleBtn.disabled = false;
@@ -1528,12 +1529,20 @@
         monitorLegend.classList.add("hidden");
         return;
       }
-      if (currentStatus.camera_state === "idle" || currentStatus.camera_state === "paused") {
+      if (
+        currentStatus.camera_state === "idle" ||
+        currentStatus.camera_state === "paused" ||
+        currentStatus.camera_state === "error"
+      ) {
         previewImg.classList.add("hidden");
         previewPlaceholder.classList.remove("hidden");
-        previewPlaceholderText.textContent = currentStatus.paused_for_lock
-          ? t("monitor.preview_locked")
-          : t("monitor.preview_idle");
+        if (currentStatus.paused_for_lock) {
+          previewPlaceholderText.textContent = t("monitor.preview_locked");
+        } else if (currentStatus.camera_state === "error") {
+          previewPlaceholderText.textContent = t("status.camera_error");
+        } else {
+          previewPlaceholderText.textContent = t("monitor.preview_idle");
+        }
         monitorLegend.classList.add("hidden");
         return;
       }
@@ -2268,7 +2277,10 @@
   armToggleBtn.addEventListener("click", async function () {
     armToggleBtn.disabled = true;
     try {
-      if (currentStatus && currentStatus.armed) {
+      const isActive = Boolean(
+        currentStatus && (currentStatus.armed || currentStatus.state === "camera_error")
+      );
+      if (isActive) {
         const st = await apiRequest("POST", "/api/disarm", {});
         renderStatus(st);
         showToast(t("monitor.stopped_toast"), false);

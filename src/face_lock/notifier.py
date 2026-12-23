@@ -45,6 +45,34 @@ _ERROR_CODE_KEYS: dict[str, str] = {
 }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects so Telegram API calls fail closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+_NO_REDIRECT_OPENER: urllib.request.OpenerDirector = urllib.request.build_opener(
+    _NoRedirectHandler()
+)
+
+
+def _no_redirect_urlopen(
+    req: urllib.request.Request | str,
+    timeout: float = 15.0,
+) -> Any:
+    """Open a Telegram API request using the no-redirect opener."""
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 def is_valid_telegram_token(token: str) -> bool:
     """Validate Telegram bot token format strictly before interpolating into any URL."""
     return isinstance(token, str) and bool(TELEGRAM_TOKEN_RE.fullmatch(token.strip()))
@@ -111,7 +139,7 @@ class TelegramNotifier:
         self._chat_id = chat_id.strip()
         self._timeout = timeout
         self._language = normalize_language(language)
-        self._urlopen = urllib.request.urlopen if urlopen is None else urlopen
+        self._urlopen = _no_redirect_urlopen if urlopen is None else urlopen
 
     def __repr__(self) -> str:
         configured = self.is_configured
@@ -422,7 +450,7 @@ def discover_telegram_chat(
             "message": _localized_error("invalid_token", lang),
         }
 
-    opener = urllib.request.urlopen if urlopen is None else urlopen
+    opener = _no_redirect_urlopen if urlopen is None else urlopen
     sleep_fn = time.sleep if sleep is None else sleep
 
     # Step 1: Verify bot token via getMe and extract validated @username.

@@ -231,7 +231,8 @@ class FaceLockTray:
     def toggle_arm_label(self) -> str:
         st = self._controller.get_status()
         lang = self._lang()
-        key = "action.stop_protection" if st.get("armed") else "action.start_protection"
+        is_active = bool(st.get("armed") or st.get("state") == "camera_error")
+        key = "action.stop_protection" if is_active else "action.start_protection"
         return translate(key, lang=lang)
 
     def open_dashboard_label(self) -> str:
@@ -255,7 +256,7 @@ class FaceLockTray:
     def handle_toggle_arm(self, _icon: Any = None, _item: Any = None) -> None:
         st = self._controller.get_status()
         try:
-            if st.get("armed"):
+            if st.get("armed") or st.get("state") == "camera_error":
                 self._controller.disarm()
             else:
                 self._controller.arm()
