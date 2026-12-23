@@ -135,13 +135,24 @@ def verify_binary_cli(
             f"--version failed (rc={ver_proc.returncode}): stdout={ver_proc.stdout!r}, "
             f"stderr={ver_proc.stderr!r}"
         )
-    if "FaceLock" not in ver_proc.stdout:
-        raise AssertionError(f"--version output missing 'FaceLock': {ver_proc.stdout!r}")
-    if expected_version and expected_version not in ver_proc.stdout:
+    version_out = ver_proc.stdout.strip()
+    if not version_out.startswith("FaceLock "):
         raise AssertionError(
-            f"--version output {ver_proc.stdout!r} does not contain {expected_version!r}"
+            f"--version output missing 'FaceLock ' prefix: {ver_proc.stdout!r}"
         )
-    print(f"OK [--version]: {ver_proc.stdout.strip()}", flush=True)
+    if expected_version:
+        normalized_expected = (
+            expected_version[1:]
+            if expected_version.startswith(("v", "V")) and len(expected_version) > 1
+            else expected_version
+        )
+        actual_version = version_out.removeprefix("FaceLock ").strip()
+        if actual_version != normalized_expected:
+            raise AssertionError(
+                f"--version mismatch: binary reported {actual_version!r} "
+                f"(stdout={ver_proc.stdout!r}), expected {normalized_expected!r}"
+            )
+    print(f"OK [--version]: {version_out}", flush=True)
 
     # 2. --help
     help_proc = _run_binary(binary, ["--help"], timeout=30.0)

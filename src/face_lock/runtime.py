@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import importlib.metadata
 import importlib.util
 import sys
@@ -115,6 +116,10 @@ def run_internal_self_test() -> int:
 
         if importlib.util.find_spec("pystray") is None:
             raise RuntimeError("pystray package is missing from runtime.")
+
+        if sys.platform.startswith("linux"):
+            importlib.import_module("Xlib.XK")
+            importlib.import_module("Xlib.support.unix_connect")
 
         _ = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
         _ = cv2.__version__

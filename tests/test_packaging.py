@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -232,6 +234,10 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
     assert "--onedir" in win_cmd
     assert "cv2_enumerate_cameras" in win_cmd
     assert "pystray._win32" in win_cmd
+    assert not any(
+        win_cmd[i] == "--collect-submodules" and win_cmd[i + 1] == "Xlib"
+        for i in range(len(win_cmd) - 1)
+    )
     assert any(";face_lock/locales" in arg for arg in win_cmd)
     assert any(";face_lock/web/static" in arg for arg in win_cmd)
     assert any(";face_recognition_models/models" in arg for arg in win_cmd)
@@ -245,7 +251,24 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
     )
     assert "cv2_enumerate_cameras" not in unix_cmd
     assert "pystray._xorg" in unix_cmd
+    assert any(
+        unix_cmd[i] == "--collect-submodules" and unix_cmd[i + 1] == "Xlib"
+        for i in range(len(unix_cmd) - 1)
+    )
     assert any(":face_lock/locales" in arg for arg in unix_cmd)
+
+    macos_cmd = build_mod.build_pyinstaller_command(
+        repo_root=REPO_ROOT,
+        models_dir=models_dir,
+        output_dir=tmp_path / "dist",
+        work_dir=tmp_path / "build",
+        platform_name="darwin",
+    )
+    assert "pystray._darwin" in macos_cmd
+    assert not any(
+        macos_cmd[i] == "--collect-submodules" and macos_cmd[i + 1] == "Xlib"
+        for i in range(len(macos_cmd) - 1)
+    )
 
     # Dry-run succeeds without PyInstaller installed.
     assert build_mod.main(["--dry-run", "--version", "1.0.0-test"]) == 0
@@ -279,6 +302,135 @@ def test_build_script_command_generation_and_archives(tmp_path: Path) -> None:
         names = set(tf.getnames())
         assert "face-lock-1.0.0-linux-x86_64/FaceLock" in names
         assert "face-lock-1.0.0-linux-x86_64/_internal/data.txt" in names
+
+
+def test_tar_gz_archive_is_byte_for_byte_reproducible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two consecutive .tar.gz builds of the same directory yield identical SHA-256 digests."""
+    build_mod = _load_script_module("packaging/build.py", "facelock_build_repro_test")
+
+    fake_bundle = tmp_path / "dist" / "FaceLock"
+    (fake_bundle / "_internal").mkdir(parents=True)
+    (fake_bundle / "FaceLock").write_bytes(b"binary-payload")
+    (fake_bundle / "_internal" / "data.txt").write_text("reproducible", encoding="utf-8")
+
+    # Advance wall-clock time between consecutive archive builds and vary output filenames
+    # to confirm neither time nor archive path leaks into the gzip header.
+    clock_values = itertools.count(1_700_000_001, 1000)
+    monkeypatch.setattr(build_mod.gzip.time, "time", lambda: float(next(clock_values)))
+
+    tar_a, sha_a = build_mod.create_archive(
+        fake_bundle,
+        tmp_path / "out_a" / "first-build.tar.gz",
+        root_folder_name="face-lock-1.0.0-linux-x86_64",
+        platform_name="linux",
+    )
+    tar_b, sha_b = build_mod.create_archive(
+        fake_bundle,
+        tmp_path / "out_b" / "second-build.tar.gz",
+        root_folder_name="face-lock-1.0.0-linux-x86_64",
+        platform_name="linux",
+    )
+
+    assert sha_a == sha_b
+    raw_a = tar_a.read_bytes()
+    raw_b = tar_b.read_bytes()
+    assert raw_a == raw_b
+    # Gzip header: magic (2B), method (1B), flags (1B, FNAME bit 0x08 clear), mtime (4B LE).
+    assert raw_a[:2] == b"\x1f\x8b"
+    assert (raw_a[3] & 0x08) == 0
+    assert struct.unpack("<I", raw_a[4:8])[0] == build_mod._FIXED_TAR_MTIME
+
+
+def test_internal_self_test_imports_linux_xlib_submodules(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """On Linux, run_internal_self_test() must actively import Xlib.XK and unix_connect."""
+    imported: list[str] = []
+    real_import_module = runtime_mod.importlib.import_module
+
+    def recording_import(name: str, package: str | None = None):
+        imported.append(name)
+        if name in ("Xlib.XK", "Xlib.support.unix_connect"):
+            return SimpleNamespace(__name__=name)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(runtime_mod.importlib, "import_module", recording_import)
+    monkeypatch.setattr(
+        recognizer_mod,
+        "load_face_recognition_module",
+        lambda: SimpleNamespace(__version__="1.3.0-test"),
+    )
+    monkeypatch.setattr(
+        recognizer_mod.FaceRecognizer,
+        "detect_locations_rgb",
+        lambda self, rgb: [],
+    )
+
+    assert runtime_mod.run_internal_self_test() == 0
+    assert "Xlib.XK" in imported
+    assert "Xlib.support.unix_connect" in imported
+    assert "SELF-TEST OK" in capsys.readouterr().out
+
+    def missing_xlib_import(name: str, package: str | None = None):
+        if name == "Xlib.support.unix_connect":
+            raise ModuleNotFoundError("No module named 'Xlib.support.unix_connect'")
+        return recording_import(name, package)
+
+    monkeypatch.setattr(runtime_mod.importlib, "import_module", missing_xlib_import)
+    assert runtime_mod.run_internal_self_test() == 1
+    assert "ModuleNotFoundError" in capsys.readouterr().err
+
+
+def test_pyproject_uses_dynamic_single_source_version() -> None:
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'dynamic = ["version"]' in pyproject_text
+    assert '[tool.setuptools.dynamic]' in pyproject_text
+    assert 'version = {attr = "face_lock._version.__version__"}' in pyproject_text
+    assert "\nversion = " not in pyproject_text.split("[tool.setuptools.dynamic]", 1)[0]
+
+
+def test_smoke_test_expected_version_exact_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke_mod = _load_script_module("packaging/smoke_test.py", "facelock_smoke_ver_test")
+    fake_bin = tmp_path / "FaceLock"
+    fake_bin.write_bytes(b"")
+
+    def fake_run(binary: Path, args: list[str], *, timeout: float = 30.0):
+        flag = args[0]
+        if flag == "--version":
+            return subprocess.CompletedProcess(
+                [str(binary), *args], 0, stdout="FaceLock 1.0.0\n", stderr=""
+            )
+        if flag == "--help":
+            return subprocess.CompletedProcess(
+                [str(binary), *args],
+                0,
+                stdout="--enroll --monitor --reset --test-telegram --ui --version",
+                stderr="",
+            )
+        if flag == "--internal-camera-probe":
+            return subprocess.CompletedProcess([str(binary), *args], 1, stdout="", stderr="")
+        if flag == "--internal-self-test":
+            return subprocess.CompletedProcess(
+                [str(binary), *args], 0, stdout="SELF-TEST OK: FaceLock 1.0.0\n", stderr=""
+            )
+        raise AssertionError(f"Unexpected args: {args}")
+
+    monkeypatch.setattr(smoke_mod, "_run_binary", fake_run)
+
+    # Exact match and v-prefixed tag match both succeed.
+    smoke_mod.verify_binary_cli(fake_bin, expected_version="1.0.0")
+    smoke_mod.verify_binary_cli(fake_bin, expected_version="v1.0.0")
+
+    # Mismatched version or partial prefix fails loudly.
+    with pytest.raises(AssertionError, match="--version mismatch"):
+        smoke_mod.verify_binary_cli(fake_bin, expected_version="1.0.1")
+    with pytest.raises(AssertionError, match="--version mismatch"):
+        smoke_mod.verify_binary_cli(fake_bin, expected_version="1.0")
 
 
 def test_smoke_test_asset_verification(tmp_path: Path) -> None:

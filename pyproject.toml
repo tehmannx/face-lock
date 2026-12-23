@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "face-lock"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Local, privacy-first webcam screen locker with optional Telegram intruder alerts."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -66,6 +66,9 @@ build = [
 [project.scripts]
 face-lock = "face_lock.cli:main"
 face-lock-ui = "face_lock.app:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "face_lock._version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

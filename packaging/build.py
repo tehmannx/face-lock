@@ -16,6 +16,7 @@ Packages the resulting ``--onedir`` bundle into a clean platform archive:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import importlib
 import importlib.util
@@ -248,6 +249,9 @@ def build_pyinstaller_command(
         "face_recognition_models",
     ]
 
+    if normalize_os_tag(platform_name) == "linux":
+        cmd.extend(["--collect-submodules", "Xlib"])
+
     for spec in collect_data_specs(repo_root, models_dir, platform_name=platform_name):
         cmd.extend(["--add-data", spec])
 
@@ -310,7 +314,17 @@ def create_archive(
                 info.external_attr = (st_mode & 0xFFFF) << 16
                 zf.writestr(info, item.read_bytes())
     else:
-        with tarfile.open(archive_path, mode="w:gz", compresslevel=6) as tf:
+        with (
+            archive_path.open("wb") as raw_fh,
+            gzip.GzipFile(
+                filename="",
+                mode="wb",
+                fileobj=raw_fh,
+                compresslevel=6,
+                mtime=_FIXED_TAR_MTIME,
+            ) as gz,
+            tarfile.open(mode="w:", fileobj=gz) as tf,
+        ):
             for item in files:
                 rel = item.relative_to(bundle_dir).as_posix()
                 arcname = f"{root_folder_name}/{rel}"
