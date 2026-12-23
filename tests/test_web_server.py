@@ -2650,3 +2650,87 @@ def test_server_bind_avoids_reverse_dns_getfqdn_stall(
     finally:
         server.server_close()
         controller.shutdown()
+
+
+def test_graceful_half_close_and_drain_bounds_bytes_and_timeout(
+    web_env: dict[str, Any],
+) -> None:
+    """Error close half-closes SHUT_WR and drains unread bytes within strict byte/time caps."""
+    import socket
+
+    from face_lock.web.server import (
+        _CLOSE_DRAIN_DEADLINE_SECONDS,
+        _CLOSE_DRAIN_MAX_BYTES,
+        _CLOSE_DRAIN_POLL_TIMEOUT,
+        FaceLockRequestHandler,
+    )
+
+    assert _CLOSE_DRAIN_POLL_TIMEOUT <= 0.05
+    assert _CLOSE_DRAIN_DEADLINE_SECONDS <= 0.10
+    assert _CLOSE_DRAIN_MAX_BYTES == 64 * 1024
+
+    class _FakeConn:
+        def __init__(self, chunks: list[bytes | Exception], initial_timeout: float = 15.0) -> None:
+            self._chunks = list(chunks)
+            self._timeout: float | None = initial_timeout
+            self.shutdown_calls: list[int] = []
+            self.timeouts_seen: list[float | None] = []
+            self.bytes_read = 0
+
+        def shutdown(self, how: int) -> None:
+            self.shutdown_calls.append(how)
+
+        def gettimeout(self) -> float | None:
+            return self._timeout
+
+        def settimeout(self, val: float | None) -> None:
+            self._timeout = val
+            self.timeouts_seen.append(val)
+
+        def recv(self, bufsize: int) -> bytes:
+            if not self._chunks:
+                return b""
+            nxt = self._chunks.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            data = nxt[:bufsize]
+            self.bytes_read += len(data)
+            return data
+
+    # 1. Small unread body followed by EOF -> SHUT_WR + drained cleanly + timeout restored.
+    handler = FaceLockRequestHandler.__new__(FaceLockRequestHandler)
+    small_conn = _FakeConn([b"unexpected-body", b""])
+    handler.connection = small_conn  # type: ignore[assignment]
+    handler._graceful_half_close_and_drain()
+    assert small_conn.shutdown_calls == [socket.SHUT_WR]
+    assert small_conn.bytes_read == len(b"unexpected-body")
+    assert small_conn.gettimeout() == 15.0
+
+    # 2. Flood stream (> 64 KiB) stops strictly at _CLOSE_DRAIN_MAX_BYTES.
+    flood_conn = _FakeConn([b"x" * 4096] * 40)
+    handler.connection = flood_conn  # type: ignore[assignment]
+    handler._graceful_half_close_and_drain()
+    assert flood_conn.shutdown_calls == [socket.SHUT_WR]
+    assert flood_conn.bytes_read == _CLOSE_DRAIN_MAX_BYTES
+    assert flood_conn.gettimeout() == 15.0
+
+    # 3. Stalled client hitting TimeoutError exits immediately without raising.
+    stalled_conn = _FakeConn([TimeoutError("timed out")])
+    handler.connection = stalled_conn  # type: ignore[assignment]
+    handler._graceful_half_close_and_drain()
+    assert stalled_conn.shutdown_calls == [socket.SHUT_WR]
+    assert stalled_conn.gettimeout() == 15.0
+    assert any(t is not None and t <= _CLOSE_DRAIN_POLL_TIMEOUT for t in stalled_conn.timeouts_seen)
+
+    # 4. Real loopback DELETE with 32 KiB unread body still delivers clean 400 + Connection: close.
+    port = web_env["port"]
+    st, hdrs, body = _raw_request(
+        port,
+        "DELETE",
+        "/api/snapshots/intruder_20261222_150000_123456.jpg",
+        headers=_auth_headers(web_env, json_ct=False),
+        body=b"A" * (32 * 1024),
+    )
+    assert st == 400
+    assert hdrs.get("connection", "").lower() == "close"
+    assert "DELETE" in json.loads(body)["error"]
